@@ -77,7 +77,7 @@
   const state = {
     ready:false, view:'painel', category:'all', region:'all', year:'all', search:'', availability:'all', menu:null, area:'all', map:'Esquerda',
     movementSearch:'', movementType:'all', page:1, pageSize:24, busy:false,
-    wines:[], movements:[], sales:[], salesSyncFailed:false, refillHistory:[], refillRequests:[], refillSyncFailed:false,
+    wines:[], movements:[], sales:[], salesSyncFailed:false, refillHistory:[], refillRequests:[], notRestocked:[], refillTab:'pending', refillSyncFailed:false,
     profiles:[], user:null, profile:null, modal:null, lastSync:null
   };
 
@@ -140,7 +140,7 @@
     closeModal();
     Object.assign(state, {
       ready:false, busy:false, view:'painel', user:null, profile:null, wines:[], profiles:[], movements:[],
-      sales:[], salesSyncFailed:false, refillHistory:[], refillRequests:[], refillSyncFailed:false,
+      sales:[], salesSyncFailed:false, refillHistory:[], refillRequests:[], notRestocked:[], refillTab:'pending', refillSyncFailed:false,
       lastSync:null, search:'', category:'all', region:'all', year:'all', menu:null, area:'all', map:'Esquerda',
       availability:'all', movementSearch:'', movementType:'all', page:1
     });
@@ -211,17 +211,18 @@
       if (state.user === user) showLoginError('Erro ao carregar a conta. ' + errorMessage(error));
     }
   }
-  async function loadRefillRequests() {
+  async function loadRefillRequests(failed = false) {
     const requests = [];
     const batchSize = 200;
     let after = 0;
     while (true) {
-      const {data, error} = await sb.from('refill_requests')
-        .select('sale_id,sale:stock_movements!refill_requests_sale_id_fkey(wine_id,quantity,actor_name,created_at)')
-        .is('completed_at', null).gt('sale_id', after).order('sale_id', {ascending:true}).limit(batchSize);
+      const query = sb.from('refill_requests')
+        .select('sale_id,completed_at,resolved_by_name,reason,sale:stock_movements!refill_requests_sale_id_fkey(wine_id,delta_fridge,actor_name,created_at)');
+      const filtered = failed ? query.eq('resolution', 'not_restocked') : query.is('completed_at', null);
+      const {data, error} = await filtered.gt('sale_id', after).order('sale_id', {ascending:true}).limit(batchSize);
       if (error) return {error};
-      for (const {sale_id, sale} of data) {
-        if (sale) requests.push({...sale, id:String(sale_id)});
+      for (const {sale_id, sale, ...resolution} of data) {
+        if (sale?.delta_fridge < 0) requests.push({...sale, ...resolution, id:String(sale_id), quantity:-sale.delta_fridge});
       }
       if (data.length < batchSize) return {data:requests};
       after = data.at(-1).sale_id;
@@ -253,9 +254,10 @@
       roleAdmin()?sb.from('profiles').select('*').order('created_at',{ascending:false}):Promise.resolve({data:[],error:null}),
       sb.from('stock_movements').select('*').eq('movement_type','refill').order('created_at',{ascending:false}).order('id',{ascending:false}).limit(400),
       loadRefillRequests().catch(error => ({error})),
-      loadSales().catch(error => ({error}))
+      loadSales().catch(error => ({error})),
+      loadRefillRequests(true).catch(error => ({error}))
     ];
-    const [wines, movements, profiles, refillHistory, refills, sales] = await Promise.all(requests);
+    const [wines, movements, profiles, refillHistory, refills, sales, notRestocked] = await Promise.all(requests);
     if (state.user !== user || revision !== loadRevision) return;
     const failed = [wines, movements, profiles, refillHistory].find(result => result.error);
     if (failed) throw failed.error;
@@ -265,10 +267,11 @@
     if (!sales.error) state.sales = sales.data;
     state.profiles = profiles.data || [];
     state.refillHistory = refillHistory.data || [];
-    state.refillSyncFailed = Boolean(refills.error);
+    state.refillSyncFailed = Boolean(refills.error || notRestocked.error);
+    if (!notRestocked.error) state.notRestocked = notRestocked.data.sort((a, b) => b.completed_at.localeCompare(a.completed_at));
     if (!refills.error) state.refillRequests = refills.data;
     state.ready=true;state.lastSync=new Date().toISOString();
-    if(!first){render();updateChrome(); if(!silent)toast('Dados atualizados.');}
+    if(!first){render();updateChrome();updateSalePlan();if(!silent)toast('Dados atualizados.');}
   }
   function setupRealtime(){
     clearRealtime();if(!state.ready||!sb)return;
@@ -325,7 +328,7 @@
     if(!w.fridge_verified_at)return {type:'unknown',label:'Arcas por conferir',help:'Falta confirmar a quantidade total nas arcas.'};
     if(w.fridge_qty>0)return {type:'available',label:'Disponível',help:`${w.fridge_qty} garrafa(s) nas arcas`};
     if(!w.storage_verified_at)return {type:'unknown',label:'Verificar garrafeira',help:'As arcas estão vazias. Falta conferir a garrafeira.'};
-    if(w.storage_qty>0)return {type:'storage',label:'Repor da garrafeira',help:`${w.storage_qty} garrafa(s) na garrafeira`};
+    if(w.storage_qty>0)return {type:'storage',label:'Disponível na garrafeira',help:`${w.storage_qty} garrafa(s) na garrafeira`};
     return {type:'soldout',label:'Sem stock',help:'Não há garrafas registadas em nenhum local.'};
   }
   function statusPill(w) {
@@ -369,9 +372,27 @@
     return {fridge, storage, total: (fridge ?? 0) + (storage ?? 0), complete: fridge !== null && storage !== null};
   }
 
+  function liveShelfLocations(wine) {
+    const locations = cellarLocations(wine);
+    if (!wine.fridge_verified_at) return locations;
+    const arcas = locations.filter(isFridgeShelf).sort((a, b) =>
+      a.shelf.localeCompare(b.shelf, 'pt') || a.position.localeCompare(b.position, 'pt', {numeric:true}));
+    if (!arcas.length) return locations;
+    const mapped = arcas.reduce((sum, location) => sum + Number(location.quantity ?? 0), 0);
+    let removed = Math.max(0, mapped - wine.fridge_qty);
+    const quantities = new Map(arcas.map(location => {
+      const amount = Number(location.quantity ?? 0);
+      const debit = Math.min(amount, removed);
+      removed -= debit;
+      return [location, amount - debit];
+    }));
+    if (wine.fridge_qty > mapped) quantities.set(arcas[0], quantities.get(arcas[0]) + wine.fridge_qty - mapped);
+    return locations.map(location => quantities.has(location) ? {...location, quantity:quantities.get(location)} : location);
+  }
+
   function arcaAmounts(wine) {
     const amounts = {'Arca 1': null, 'Arca 2': null};
-    for (const location of cellarLocations(wine)) {
+    for (const location of liveShelfLocations(wine)) {
       if (isFridgeShelf(location) && Object.hasOwn(amounts, location.shelf) && location.quantity != null) {
         amounts[location.shelf] = (amounts[location.shelf] ?? 0) + Number(location.quantity);
       }
@@ -411,18 +432,20 @@
   function summarizeStock() {
     const types = Object.fromEntries(Object.keys(WINE_TYPES).map(category => [category, 0]));
     const alerts = [];
-    let storage = null, pending = 0, low = 0, overstock = 0;
+    let storage = null, pending = 0, low = 0, overstock = 0, unassignedCold = 0;
     const arcaTotals = {'Arca 1': null, 'Arca 2': null};
     for (const wine of activeWines()) {
       const stock = stockAmounts(wine);
       if (stock.storage !== null) storage = (storage ?? 0) + stock.storage;
-      // O resumo usa as mesmas quantidades dos três cartões de localização.
-      let wineTotal = stock.storage ?? 0;
+      let mappedCold = 0;
       for (const [arca, amount] of Object.entries(arcaAmounts(wine))) {
         if (amount === null) continue;
         arcaTotals[arca] = (arcaTotals[arca] ?? 0) + amount;
-        wineTotal += amount;
+        mappedCold += amount;
       }
+      const cold = stock.fridge ?? mappedCold;
+      unassignedCold += Math.max(0, cold - mappedCold);
+      const wineTotal = (stock.storage ?? 0) + cold;
       if (!stock.complete) pending++;
       types[Object.hasOwn(types, wine.category) ? wine.category : 'por_confirmar'] += wineTotal;
       const {kind} = inventoryStatus(stock);
@@ -434,8 +457,8 @@
     alerts.sort((a, b) => priority[a.kind] - priority[b.kind] || a.stock.total - b.stock.total || a.wine.name.localeCompare(b.wine.name, 'pt'));
     const locations = [storage, ...Object.values(arcaTotals)];
     const knownTotals = locations.filter(quantity => quantity !== null);
-    const total = knownTotals.length ? knownTotals.reduce((sum, quantity) => sum + quantity, 0) : null;
-    return {storage, arcaTotals, total, pending, low, overstock, types, alerts};
+    const total = knownTotals.length || unassignedCold ? knownTotals.reduce((sum, quantity) => sum + quantity, unassignedCold) : null;
+    return {storage, arcaTotals, total, pending, low, overstock, types, alerts, unassignedCold};
   }
 
   function wineMatches(wine, query) {
@@ -529,7 +552,7 @@
   function renderMetrics(stock) {
     return `<section class="metric-grid" aria-label="Resumo do stock">
       ${metricTile({title:'Total em stock', value:stock.total,
-        note:'Garrafeira + arcas no mapa', symbol:'bottles', theme:'total', filter:'all'})}
+        note:stock.unassignedCold ? `Inclui ${stock.unassignedCold} sem arca identificada` : 'Garrafeira + arcas', symbol:'bottles', theme:'total', filter:'all'})}
       ${metricTile({title:'Garrafeira', value:stock.storage,
         note:'Garrafas conferidas', symbol:'warehouse', theme:'storage', filter:'all', area:'cellar'})}
       ${Object.entries(stock.arcaTotals).map(([arca, value]) => metricTile({
@@ -574,7 +597,7 @@
       : view === 'inventario' ? [`Garrafeira ${formatCount(stock.storage)}`,
         ...arcas.filter(([, count]) => count !== null).map(([arca, count]) => `${arca} ${formatCount(count)} no mapa`)].join(' · ')
       : total === '—' ? total : `${total} ${stock.total === 1 ? 'garrafa conferida' : 'garrafas conferidas'}`;
-    const actions = {available:['sale', 'Vender'], storage:['refill', 'Repor'], soldout:['alternatives', 'Alternativas'], unknown:['count', 'Conferir']};
+    const actions = {available:['sale', 'Vender'], storage:['sale', 'Vender'], soldout:['alternatives', 'Alternativas'], unknown:['count', 'Conferir']};
     const [action, actionLabel] = view === 'inventario' ? actions.unknown : actions[fridgeState.type];
 
     let counts;
@@ -690,15 +713,32 @@
           ${blocked ? `<p class="refill-warning">${blocked}</p>` : ''}
         </div>
         ${readOnly() ? '' : `<button type="button" class="btn btn-outline refill-check" data-action="confirm-refill" data-id="${esc(request.id)}"
-          aria-label="Confirmar reposição de ${quantity} de ${esc(name)}" ${blocked ? 'disabled' : ''}>${icon('check')} Reposto</button>`}
+          aria-label="Resolver reposição de ${quantity} de ${esc(name)}">${icon('check')} Reposto</button>`}
       </li>`;
     }).join('')}</ul>`;
+  }
+
+  function notRestockedList(requests) {
+    if (!requests.length) return '<p class="empty-list">Nenhuma reposição marcada como não feita.</p>';
+    return `<ul class="refill-list">${requests.map(request => `<li class="refill-row">
+      <span class="refill-icon">${icon('circle-x')}</span>
+      <div class="refill-copy">
+        <button type="button" class="refill-wine" data-action="details" data-id="${esc(request.wine_id)}">${esc(getWine(request.wine_id)?.name || request.wine_id)}</button>
+        <p>${listCount(request.quantity, 'garrafa', 'garrafas')} · Fechado por ${esc(request.resolved_by_name)}</p>
+        <p><strong>Motivo</strong> ${esc(request.reason)}</p>
+        <time datetime="${esc(request.completed_at)}">${esc(fmtTime(request.completed_at))}</time>
+      </div>
+    </li>`).join('')}</ul>`;
   }
 
   function renderAlerts(stock) {
     return `<section class="notification-view" aria-labelledby="section-title">
       <section class="dash-panel" aria-labelledby="refill-title">
-        ${sectionHead('refill-title', 'Reposições pendentes', 'snowflake', 'reposicoes', 'Histórico de reposições')}
+        ${sectionHead('refill-title', 'Reposições', 'snowflake', 'reposicoes', 'Histórico de reposições')}
+        <div class="history-tabs" role="group" aria-label="Estado das reposições">
+          <button type="button" class="history-tab" data-action="refill-tab" data-tab="pending" aria-pressed="${state.refillTab === 'pending'}">Pendentes</button>
+          <button type="button" class="history-tab" data-action="refill-tab" data-tab="failed" aria-pressed="${state.refillTab === 'failed'}">Não repostos</button>
+        </div>
         ${state.refillSyncFailed ? '<p class="refill-warning" role="status">Não foi possível atualizar as reposições.</p>' : ''}
         <div id="refill-results"></div>
       </section>
@@ -708,6 +748,13 @@
         ${pendingLink(stock)}
       </section>
     </section>`;
+  }
+
+  function movementLocation(movement) {
+    if (movement.movement_type === 'sale' && movement.delta_fridge < 0 && movement.delta_storage < 0) {
+      return `Arcas (${-movement.delta_fridge}) · Garrafeira (${-movement.delta_storage})`;
+    }
+    return STOCK_LOCATION_LABELS[movement.location] ?? movement.location;
   }
 
   function listCount(length, singular, plural) {
@@ -724,11 +771,14 @@
   function updateResults() {
     if (state.view === 'alertas') {
       const query = norm(state.search.trim());
-      const pending = state.refillRequests.filter(request => {
+      const failed = state.refillTab === 'failed';
+      const requests = (failed ? state.notRestocked : state.refillRequests).filter(request => {
         const wine = getWine(request.wine_id);
-        return norm(request.actor_name).includes(query) || (wine && wineMatches(wine, query));
+        return norm([request.actor_name, request.resolved_by_name, request.reason].join(' ')).includes(query)
+          || (wine && wineMatches(wine, query));
       });
-      $('#refill-results').innerHTML = pending.length || !state.refillSyncFailed ? refillList(pending) : '';
+      $('#refill-results').innerHTML = requests.length || !state.refillSyncFailed
+        ? (failed ? notRestockedList(requests) : refillList(requests)) : '';
       $('#alert-results').innerHTML = alertList(summarizeStock().alerts.filter(({wine}) => wineMatches(wine, query)));
       return;
     }
@@ -801,7 +851,7 @@
     });
     const byPosition = new Map(cells.map(cell => [cell.code, cell.entries]));
     for (const wine of activeWines()) {
-      for (const location of cellarLocations(wine)) {
+      for (const location of (cold ? liveShelfLocations(wine) : cellarLocations(wine))) {
         if (location.shelf !== zone || isFridgeShelf(location) !== cold) continue;
         const entries = byPosition.get(location.position);
         if (!entries) continue;
@@ -828,7 +878,7 @@
   function mapCellCount(entries, cold) {
     if (!entries.length) return 'Por confirmar';
     const bottles = entries.reduce((sum, entry) => sum + entry.bottles, 0);
-    return cold && bottles ? listCount(bottles, 'garrafa', 'garrafas') : listCount(entries.length, 'registo', 'registos');
+    return cold ? listCount(bottles, 'garrafa', 'garrafas') : listCount(entries.length, 'registo', 'registos');
   }
 
   function renderMapPanel(map) {
@@ -981,7 +1031,7 @@
     </summary><div class="history-details">
       ${m.actor_name ? `<p><b>Registado por</b> ${esc(m.actor_name)}</p>` : ''}
       ${m.note ? `<p><b>Nota</b> ${esc(m.note)}</p>` : ''}
-      ${m.location ? `<p><b>Localização</b> ${esc(STOCK_LOCATION_LABELS[m.location] ?? m.location)}</p>` : ''}
+      ${m.location ? `<p><b>Localização</b> ${esc(movementLocation(m))}</p>` : ''}
       ${!m.actor_name && !m.note && !m.location ? '<p>Sem detalhes adicionais.</p>' : ''}
     </div></details></li>`;
   }
@@ -1143,13 +1193,6 @@
   function openMove(w, action='sale') {
     if (readOnly()) return;
     if (!w || !Object.hasOwn(ACTIONS, action)) return;
-    const requestedSale = action === 'sale';
-    if (requestedSale) {
-      const {type} = stockState(w);
-      if (type === 'soldout') return openAlternatives(w);
-      if (type === 'unknown') action = 'count';
-      if (type === 'storage') action = 'refill';
-    }
     if (action === 'receive' && !roleAdmin()) {
       toast('Só os administradores podem registar novas entradas.', 'warning');
       return;
@@ -1171,26 +1214,64 @@
     const receiveStorage = action === 'receive' && !w.fridge_verified_at && w.storage_verified_at;
     const preferredLocation = countStorage || receiveStorage ? 'storage' : 'fridge';
     const verifiedQuantity = location => w[location + '_verified_at'] ? w[location + '_qty'] : 0;
-    const choices = hasLocation ? `<label class="field full">${isCount ? 'Contagem' : isLoss ? 'Origem' : 'Destino'}<select name="location" id="move-location">
+    const choices = isSale ? `<label class="field full">Origem<select name="location" id="move-location">
+      <option value="fridge">Automática · arcas primeiro</option><option value="storage">Só Garrafeira</option>
+    </select></label>` : hasLocation ? `<label class="field full">${isCount ? 'Contagem' : isLoss ? 'Origem' : 'Destino'}<select name="location" id="move-location">
       <option value="fridge">${STOCK_LOCATION_LABELS.fridge}</option><option value="storage" ${preferredLocation === 'storage' ? 'selected' : ''}>${STOCK_LOCATION_LABELS.storage}</option>
     </select></label>` : '';
     const quantity = isCount
       ? `<label class="field full">Garrafas contadas<input id="move-count" name="count" type="number" inputmode="numeric" min="0" max="100000" step="1" required value="${verifiedQuantity(preferredLocation)}"></label>`
-      : '<label class="field full">Garrafas<input id="move-amount" name="amount" type="number" inputmode="numeric" min="1" max="10000" step="1" required value="1"></label>';
+      : `<label class="field full">${isSale ? 'Garrafas a vender' : 'Garrafas'}<input id="move-amount" name="amount" type="number" inputmode="numeric" min="1" max="10000" step="1" required value="1"></label>`;
     const note = isLoss
       ? '<label class="field full">Motivo da quebra<textarea name="note" maxlength="500" minlength="3" required></textarea></label>'
       : '<details class="form-disclosure full"><summary>Adicionar nota</summary><label class="field"><span class="sr-only">Nota</span><textarea name="note" maxlength="500"></textarea></label></details>';
     const confirm = isSale ? 'Confirmar venda' : isCount ? 'Guardar contagem' : 'Confirmar';
-    const mappedShelves = shelfCodes(w, location => isSale ? isFridgeShelf(location) : action !== 'refill' || !isFridgeShelf(location));
-    openModal(ACTIONS[action], w.name, `${stockBoxes(w, isSale ? ['fridge'] : ['fridge', 'storage'])}
+    const mappedShelves = isSale ? '' : shelfCodes(w, location => action !== 'refill' || !isFridgeShelf(location));
+    openModal(ACTIONS[action], w.name, `<div id="move-stock">${stockBoxes(w)}</div>
       ${mappedShelves ? `<p class="wine-shelf">${esc(mappedShelves)}</p>` : ''}
-      <form id="movement-form" class="movement-form" data-wine="${esc(w.id)}" data-kind="${esc(action)}"${requestedSale && !isSale ? ' data-continue-sale' : ''}>
-        <div class="form-grid">${choices}${quantity}${note}</div>
+      <form id="movement-form" class="movement-form" data-wine="${esc(w.id)}" data-kind="${esc(action)}">
+        <div class="form-grid">${choices}${quantity}${isSale ? '<div id="sale-stock-plan" class="full" aria-live="polite"></div>' : ''}${note}</div>
         <div class="modal-actions"><button class="btn btn-outline" type="button" data-close-modal>Cancelar</button><button class="btn btn-primary" type="submit" id="move-submit">${confirm}</button></div>
       </form>`);
+    if (isSale) {
+      $('#move-amount').addEventListener('input', updateSalePlan);
+      $('#move-location').addEventListener('change', updateSalePlan);
+      updateSalePlan();
+      $('#move-amount').focus();
+    }
     if (isCount) $('#move-location').addEventListener('change', e => {
       $('#move-count').value = verifiedQuantity(e.target.value);
     });
+  }
+
+  function planSale(wine, amount, source) {
+    const stock = stockAmounts(wine);
+    const fridge = source === 'storage' ? 0 : Math.min(amount, stock.fridge ?? 0);
+    const storage = amount - fridge;
+    return {fridge, storage, enough: storage <= (stock.storage ?? 0)};
+  }
+
+  function updateSalePlan() {
+    const form = $('#movement-form[data-kind="sale"]');
+    if (!form) return;
+    const wine = getWine(form.dataset.wine);
+    const amount = form.elements.amount.valueAsNumber;
+    const valid = Number.isSafeInteger(amount) && amount >= 1 && amount <= 10000;
+    const plan = valid && wine && !wine.archived ? planSale(wine, amount, form.elements.location.value) : null;
+    $('#move-submit').disabled = state.busy || !plan?.enough;
+    if (wine) $('#move-stock').innerHTML = stockBoxes(wine);
+    const preview = $('#sale-stock-plan');
+    if (!plan) { preview.textContent = ''; return; }
+    if (!plan.enough) {
+      preview.innerHTML = '<p class="refill-warning">Stock confirmado insuficiente para esta quantidade.</p>';
+      return;
+    }
+    const sourcing = location => listCount(plan[location], 'garrafa', 'garrafas');
+    const arcas = shelfCodes(wine, isFridgeShelf) || 'Prateleira por identificar';
+    const garrafeira = shelfCodes(wine, location => !isFridgeShelf(location)) || 'Prateleira por identificar';
+    preview.innerHTML = `${plan.fridge ? `<p><strong>Arcas · ${sourcing('fridge')}</strong><br>${esc(arcas)}</p>` : ''}
+      ${plan.storage ? `<p class="${plan.fridge ? 'refill-warning' : 'helper-text'}"><strong>Buscar ${sourcing('storage')} na Garrafeira</strong><br>${esc(garrafeira)}</p>` : ''}
+      ${plan.fridge ? `<p class="helper-text">Reposição nas arcas · ${sourcing('fridge')}</p>` : ''}`;
   }
 
   function openDetails(w) {
@@ -1199,21 +1280,21 @@
     const id = esc(w.id);
     const button = (action, label, primary=false) => `<button class="btn ${primary ? 'btn-primary' : 'btn-outline'}" type="button" data-action="${action}" data-id="${id}">${label}</button>`;
     const mainAction = type === 'available' ? button('sale', 'Vender', true)
-      : type === 'storage' ? button('refill', 'Repor', true)
+      : type === 'storage' ? button('sale', 'Vender', true)
       : type === 'soldout' ? button('alternatives', 'Alternativas', true) : '';
     const refill = type !== 'storage' && w.storage_verified_at && w.fridge_verified_at && w.storage_qty > 0 ? button('refill', 'Repor') : '';
     const specs = [`${w.volume_ml || 750} ml`, wineYears(w).join(' / '), menuLabel(w)].filter(Boolean).join(' · ');
-    const locations = preferredLocations(w);
+    const locations = liveShelfLocations(w).sort((left, right) => Number(isFridgeShelf(right)) - Number(isFridgeShelf(left)));
     const mappedShelves = locations.length ? `<section class="mapped-shelves">
       <h3 class="modal-subheading">Localizações</h3>
       <ul>${locations.map(location => {
         const pieces = [
-          location.label, location.vintage, location.quantity ? listCount(location.quantity, 'garrafa', 'garrafas') : '',
+          location.label, location.vintage, location.quantity != null ? listCount(location.quantity, 'garrafa', 'garrafas') : '',
           location.boxes ? listCount(location.boxes, 'caixa', 'caixas') : '', location.note
         ].filter(Boolean);
         return `<li><strong>${esc(shelfLabel(location))}</strong> <span>${esc(pieces.join(' · '))}</span></li>`;
       }).join('')}</ul>
-      <p class="helper-text">As quantidades por prateleira são as do levantamento.</p>
+      <p class="helper-text">Na Garrafeira, as quantidades por prateleira são as do levantamento.</p>
     </section>` : '';
     const extras = `${button('return', ACTIONS.return)}${button('loss', 'Registar quebra')}${roleAdmin() ? button('receive', 'Nova entrada') + button('edit', 'Editar vinho') : ''}`;
     openModal(w.name, [CATEGORIES[w.category], w.region].filter(Boolean).join(' · '), `
@@ -1241,35 +1322,56 @@
     if(!Number.isSafeInteger(p_amount)||p_amount<1||p_amount>10000)throw new Error('Quantidade inválida.');
     if(type==='count'&&(!Number.isSafeInteger(p_count)||p_count<0||p_count>100000))throw new Error('Contagem inválida.');
     if(type==='loss'&&p_note.length<3)throw new Error('Indica o motivo da quebra.');
-    const {error}=await sb.rpc('record_movement',{p_wine_id:wineId,p_type:type,p_amount,p_location,p_count,p_note});if(error)throw error;
+    const wine = getWine(wineId);
+    if (type === 'sale' && (!wine || wine.archived)) throw new Error('Vinho inexistente ou arquivado.');
+    const sale = type === 'sale' ? planSale(wine, p_amount, p_location) : null;
+    const args = {p_wine_id:wineId, p_amount, p_location, p_note};
+    if (sale && !sale.enough) throw new Error('Stock confirmado insuficiente para esta quantidade.');
+    const {error} = sale
+      ? await sb.rpc('record_sale', {...args, p_expected_fridge:sale.fridge})
+      : await sb.rpc('record_movement', {...args, p_type:type, p_count});
+    if (error) throw error;
     await loadRemote({silent:true}).catch(() => updateChrome('offline'));
+    return sale;
   }
-  async function confirmRefill(button) {
-    if (readOnly()) return;
-    const saleId = button.dataset.id;
-    if (state.busy || !state.refillRequests.some(request => request.id === saleId)) return;
-    const user = state.user;
-    const modal = state.modal;
-    state.busy = true;
-    button.disabled = true;
-    try {
-      const {data:confirmed, error} = await sb.rpc('confirm_refill', {p_sale_id:saleId});
-      if (state.user !== user) return;
-      if (error) throw error;
-      state.refillRequests = state.refillRequests.filter(request => request.id !== saleId);
-      if (modal && state.modal === modal) closeModal();
-      render();
-      toast(confirmed ? 'Reposição registada no histórico.' : 'Esta reposição já foi confirmada.');
-      await loadRemote({silent:true}).catch(() => updateChrome('offline'));
-    } catch (error) {
-      if (state.user === user) {
-        toast(errorMessage(error), 'error');
-        queueRefresh();
-      }
-    } finally {
-      if (state.user === user) state.busy = false;
-      if (button.isConnected) button.disabled = false;
-    }
+  function openRefillDecision(saleId) {
+    if (readOnly() || state.busy) return;
+    const request = state.refillRequests.find(item => item.id === saleId);
+    if (!request) return;
+    const wine = getWine(request.wine_id);
+    const canRestock = !wine?.archived && wine?.storage_verified_at && wine.storage_qty >= request.quantity;
+    openModal('Foi reposto?', wine?.name || request.wine_id, `<form id="refill-resolution" data-id="${esc(saleId)}">
+      <p class="modal-summary">${listCount(request.quantity, 'garrafa a repor', 'garrafas a repor')} nas arcas.</p>
+      ${canRestock ? '' : '<p class="refill-warning">A Garrafeira não tem stock confirmado suficiente para esta reposição.</p>'}
+      <label class="field">Confirmação<select name="restocked" required>
+        <option value="">Selecionar</option>
+        <option value="yes" ${canRestock ? '' : 'disabled'}>Sim</option>
+        <option value="no">Não</option>
+      </select></label>
+      <div id="refill-reason" hidden><label class="field">Por que não foi reposto?<textarea name="reason" maxlength="500"></textarea></label></div>
+      <div class="modal-actions"><button class="btn btn-outline" type="button" data-close-modal>Cancelar</button>
+        <button class="btn btn-primary" type="submit">Guardar</button></div>
+    </form>`);
+    const form = $('#refill-resolution');
+    form.elements.restocked.addEventListener('change', () => {
+      const failed = form.elements.restocked.value === 'no';
+      $('#refill-reason').hidden = !failed;
+      form.elements.reason.required = failed;
+      if (failed) form.elements.reason.focus();
+    });
+  }
+
+  async function resolveRefill(fd, form) {
+    const restocked = fd.get('restocked') === 'yes';
+    const reason = String(fd.get('reason') || '').trim();
+    if (!restocked && !reason) throw new Error('Escreve o motivo da não reposição.');
+    const {data, error} = await sb.rpc('resolve_refill', {
+      p_sale_id:form.dataset.id, p_restocked:restocked, p_reason:restocked ? null : reason
+    });
+    if (error) throw error;
+    state.refillRequests = state.refillRequests.filter(request => request.id !== form.dataset.id);
+    await loadRemote({silent:true}).catch(() => updateChrome('offline'));
+    toast(!data ? 'Esta reposição já foi fechada.' : restocked ? 'Reposição registada.' : 'Registado em Não repostos.');
   }
   async function saveWine(fd,form){
     const p_id=form.dataset.id||null,p_name=String(fd.get('name')||'').trim(),p_category=String(fd.get('category')),p_region=String(fd.get('region')||'').trim();
@@ -1300,7 +1402,7 @@
   }
   function exportHistory(){const rows=[['Data','Vinho','Tipo','Quantidade','Localização','Total das arcas antes','Total das arcas depois','Garrafeira antes','Garrafeira depois','Colaborador','Nota']];
     const movements = state.view === 'vendas' ? state.sales : state.view === 'reposicoes' ? state.refillHistory : state.movements;
-    movements.forEach(m=>rows.push([m.created_at,getWine(m.wine_id)?.name||m.wine_id,ACTIONS[m.movement_type]||m.movement_type,m.quantity,STOCK_LOCATION_LABELS[m.location]??m.location,m.before_fridge_qty,m.after_fridge_qty,m.before_storage_qty,m.after_storage_qty,m.actor_name,m.note]));
+    movements.forEach(m=>rows.push([m.created_at,getWine(m.wine_id)?.name||m.wine_id,ACTIONS[m.movement_type]||m.movement_type,m.quantity,movementLocation(m),m.before_fridge_qty,m.after_fridge_qty,m.before_storage_qty,m.after_storage_qty,m.actor_name,m.note]));
     const salesOnly = state.view === 'vendas';
     download('silas-vino-' + (salesOnly ? 'vendas' : 'movimentos') + '-' + new Date().toISOString().slice(0,10) + '.csv', csv(rows), 'text/csv;charset=utf-8');
     toast(salesOnly ? 'Vendas exportadas.' : 'Histórico exportado.');
@@ -1368,7 +1470,13 @@
     if(el.id==='signout'||el.id==='pending-signout'){await signout();return;}
     if(el.id==='pending-reload'){if(state.user)await loadUser(state.user);return;}
     let action=el.dataset.action;if(!action)return;
-    if (action === 'confirm-refill') { await confirmRefill(el); return; }
+    if (action === 'confirm-refill') { openRefillDecision(el.dataset.id); return; }
+    if (action === 'refill-tab') {
+      state.refillTab = el.dataset.tab;
+      $$('[data-action="refill-tab"]').forEach(button => button.setAttribute('aria-pressed', button === el));
+      updateResults();
+      return;
+    }
     if (action === 'map-zone') {
       state.map = el.dataset.zone;
       $$('[data-action="map-zone"]').forEach(button => button.setAttribute('aria-pressed', button === el));
@@ -1410,21 +1518,40 @@
       el.disabled=true;try{await updateUser(p.id,role,approved);toast('Permissões atualizadas.');}catch(err){toast(errorMessage(err),'error');}finally{el.disabled=false;}return;
     }
   }
-  async function handleSubmit(e){if(e.target.id==='auth-form'){e.preventDefault();await doAuth(e);return;}
-    if(e.target.id!=='movement-form'&&e.target.id!=='wine-editor')return;
-    e.preventDefault();if(state.busy)return;
-    let form=e.target;const fd=new FormData(form),btn=$('[type=submit]',form);state.busy=true;btn.disabled=true;
+  async function handleSubmit(e) {
+    const form = e.target;
+    if (form.id === 'auth-form') { e.preventDefault(); await doAuth(e); return; }
+    if (!['movement-form', 'wine-editor', 'refill-resolution'].includes(form.id)) return;
+    e.preventDefault();
+    if (state.busy) return;
+    const fd = new FormData(form);
+    const button = $('[type=submit]', form);
     const modal = state.modal;
-    try{
-      if(form.id==='movement-form') {const t=form.dataset.kind;await doMovement(fd,form);toast(t==='sale'?'Venda registada. Reposição enviada para o sino.':t==='count'?'Contagem guardada.':'Stock atualizado com sucesso.');}
-      else{await saveWine(fd,form);toast('Referência guardada na carta.');}
-      if (form.hasAttribute('data-continue-sale') && state.modal === modal) {
-        const wine = getWine(form.dataset.wine);
-        if (wine?.fridge_verified_at && wine.fridge_qty > 0) { openMove(wine, 'sale'); return; }
+    state.busy = true;
+    button.disabled = true;
+    try {
+      if (form.id === 'movement-form') {
+        const sale = await doMovement(fd, form);
+        if (sale) toast(sale.fridge ? `Venda registada. A repor ${listCount(sale.fridge, 'garrafa', 'garrafas')} nas arcas.` : 'Venda registada na Garrafeira.');
+        else toast(form.dataset.kind === 'count' ? 'Contagem guardada.' : 'Stock atualizado com sucesso.');
+      } else if (form.id === 'refill-resolution') {
+        await resolveRefill(fd, form);
+      } else {
+        await saveWine(fd, form);
+        toast('Referência guardada na carta.');
       }
-      closeModal();render();
-    }catch(err){toast(errorMessage(err),'error');}
-    finally{state.busy=false;if(btn.isConnected)btn.disabled=false;}
+      if (state.modal === modal) closeModal();
+      render();
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+      if (form.dataset.kind === 'sale' || form.id === 'refill-resolution') {
+        await loadRemote({silent:true}).catch(() => updateChrome('offline'));
+      }
+    } finally {
+      state.busy = false;
+      if (button.isConnected) button.disabled = false;
+      updateSalePlan();
+    }
   }
   function bindEvents(){
     document.addEventListener('click',handleClick);

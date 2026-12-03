@@ -260,7 +260,7 @@ h1, h2 { font-family: var(--serif); font-weight: 400; }
 .btn-block { width: 100%; }
 .text-button { border: 0; background: none; padding: 5px 0; color: var(--wine); font-weight: 650; font-size: 13px; text-decoration: underline; text-underline-offset: 3px; }
 
-.metric-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.metric-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
 .metric-tile {
   display: flex;
   align-items: flex-start;
@@ -335,6 +335,7 @@ h1, h2 { font-family: var(--serif); font-weight: 400; }
 .table-location span { display: inline-flex; align-items: center; gap: 5px; }
 .table-location svg { width: 14px; height: 14px; color: var(--accent); }
 .table-count { font-variant-numeric: tabular-nums; font-weight: 650; }
+.table-count small { display: block; color: var(--muted); font-size: 10px; font-weight: 400; }
 .wine-details { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 0; border: 0; background: transparent; text-align: left; }
 .wine-details:hover strong { color: var(--wine); text-decoration: underline; text-underline-offset: 3px; }
 .wine-identity { min-width: 0; }
@@ -575,7 +576,7 @@ h1, h2 { font-family: var(--serif); font-weight: 400; }
     left: 0;
     right: 0;
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(6, minmax(0, 1fr));
     padding: 3px 8px max(3px, env(safe-area-inset-bottom));
     background: #431721;
     color: #f3d9c2;
@@ -682,4 +683,145 @@ h1, h2 { font-family: var(--serif); font-weight: 400; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
+
+.inventory-areas {
+  display: flex;
+  gap: .5rem;
+  flex-wrap: wrap;
+  margin-bottom: 1rem;
+}
+.inventory-areas [aria-pressed="true"] {
+  color: #fff;
+  background: #3b282b;
+  border-color: #3b282b;
+}
+.inventory-map-link { margin-left: auto; }
+.maps-view { display: grid; gap: 14px; }
+.map-areas { display: flex; flex-wrap: wrap; gap: 8px; }
+.map-areas .btn { flex: 0 0 auto; min-height: 44px; background: var(--white); }
+.map-areas .btn:hover { background: #f5e6e4; }
+.map-areas [aria-pressed="true"], .map-areas [aria-pressed="true"]:hover {
+  border-color: var(--wine-dark);
+  background: var(--wine-dark);
+  color: var(--light);
+}
+.map-board {
+  overflow: hidden;
+  border: 1px solid var(--outline);
+  border-radius: 12px;
+  background: var(--white);
+  box-shadow: var(--panel-shadow);
+}
+.map-board-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 24px;
+  padding: clamp(14px, 2.4vw, 32px);
+  border-bottom: 3px solid #d5ab7c;
+  background: linear-gradient(110deg, var(--wine-dark), var(--dark));
+  color: var(--light);
+}
+.map-board-head h2 { font-size: clamp(25px, 3.2vw, 43px); line-height: 1.07; }
+.map-board-head p { margin-top: 6px; color: #f0cdb5; font-size: 13px; }
+.map-image-button { min-height: 44px; border-color: #e6bc92; color: var(--light); background: transparent; }
+.map-image-button:hover { background: #fff1dc19; }
+.map-board-body { padding: clamp(10px, 1.65vw, 23px); background: var(--paper); }
+.map-columns, .map-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--map-columns), minmax(0, 1fr));
+  gap: clamp(6px, 1.05vw, 15px);
+}
+.map-columns { margin-bottom: 8px; color: var(--wine-dark); text-align: center; font-weight: 700; }
+.map-cell {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  border: 1px solid var(--outline);
+  border-radius: 8px;
+  background: var(--white);
+}
+.map-cell-unchecked { border-style: dashed; background: transparent; }
+.map-cell-open {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  width: 100%;
+  min-height: 46px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px 7px 0 0;
+  background: var(--accent-bg);
+  text-align: left;
+  color: var(--wine-dark);
+}
+.map-cell-unchecked .map-cell-open { border-radius: 7px; background: transparent; }
+.map-cell-open:hover { background: #ead9c4; }
+.map-cell-open strong { font: 400 20px/1.05 var(--serif); }
+.map-cell-open small { font-size: 11px; color: var(--muted); }
+.map-wines { margin: 0; padding: 2px 8px 6px; list-style: none; }
+.map-wines li + li { border-top: 1px solid var(--line); }
+.map-wines button {
+  display: block;
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 3px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  text-align: left;
+}
+.map-wines button:hover { background: var(--accent-bg); }
+.map-wines strong { display: block; font-size: 13px; line-height: 1.28; }
+.map-wines small { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; line-height: 1.3; }
+.map-caption { margin-top: 12px; color: var(--muted); font-size: 12px; }
+.map-touch-hint { display: none; }
+.map-image-preview { display: grid; justify-items: start; gap: 12px; }
+.map-image-preview a { text-decoration: none; }
+.map-image-preview img { width: 100%; height: auto; border: 1px solid var(--line); }
+@media (max-width: 760px) {
+  .inventory-map-link { margin-left: 0; }
+  .map-cell > .map-wines { display: none; }
+  .map-cell-open { display: grid; align-content: center; align-items: center; justify-content: start; min-height: 66px; padding: 6px 7px; border-radius: 7px; }
+  .map-cell-open strong { font-size: 18px; }
+  .map-touch-hint { display: block; margin-top: 4px; }
+}
+.wine-identity small.wine-shelf,
+.wine-shelf {
+  color: #78344a;
+  font-weight: 650;
+}
+.wine-identity small.wine-shelf-compact {
+  display: none;
+}
+.mapped-shelves ul {
+  margin: .45rem 0;
+  padding: 0;
+  list-style: none;
+}
+.mapped-shelves li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem .65rem;
+  padding: .3rem 0;
+}
+@media (max-width: 730px) {
+  .wine-identity small.wine-shelf-compact {
+    display: block;
+  }
+}
+
+.metric-overstock { --metric-base: #513750; --metric-edge: #51375070; --metric-image: url("assets/metric-barrels.webp"); }
+.status-overstock { --status-bg: #eee3f0; --status-ink: #623861; }
+.alert-overstock .stock-alert-amount { color: #623861; }
+
+@media (max-width: 1280px) and (min-width: 731px) {
+  .metric-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+
+@media (min-width: 621px) and (max-width: 760px) {
+  .table-inventario :is(.table-type, .table-year) { display: none; }
 }

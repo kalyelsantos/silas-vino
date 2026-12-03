@@ -7,21 +7,25 @@
   const currency = new Intl.NumberFormat('pt-PT', { style: 'currency', currency: 'EUR' });
   const dateTime = new Intl.DateTimeFormat('pt-PT', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
   const integer = new Intl.NumberFormat('pt-PT');
-  const CATEGORIES = { tinto: 'Tintos', branco: 'Brancos', rose: 'Rosés', espumante: 'Espumantes', sobremesa: 'Sobremesa' };
+  const CATEGORIES = { tinto: 'Tintos', branco: 'Brancos', rose: 'Rosés', espumante: 'Espumantes', sobremesa: 'Sobremesa', por_confirmar: 'Tipo a confirmar' };
   const WINE_TYPES = {
     tinto: {label: 'Tinto', color: '#78243c'},
     branco: {label: 'Branco', color: '#d7a64b'},
     rose: {label: 'Rosé', color: '#cf7d76'},
     espumante: {label: 'Espumante', color: '#bca79a'},
-    sobremesa: {label: 'Sobremesa', color: '#66765f'}
+    sobremesa: {label: 'Sobremesa', color: '#66765f'},
+    por_confirmar: {label: 'A confirmar', color: '#77716e'}
   };
-  const ACTIONS = { sale: 'Venda', refill: 'Repor frigorífico', return: 'Devolver ao armazém', receive: 'Nova entrada', loss: 'Quebra / perda', count: 'Contagem física' };
+  const ACTIONS = { sale: 'Venda', refill: 'Repor arcas', return: 'Devolver à garrafeira', receive: 'Nova entrada', loss: 'Quebra / perda', count: 'Contagem física' };
+  const STOCK_LOCATION_LABELS = {fridge: 'Arcas (total conjunto)', storage: 'Garrafeira'};
   const VIEW_TITLES = {
-    painel: 'Gestão da garrafeira', inventario: 'Inventário', carta: 'Carta de vinhos',
-    entradas: 'Entradas', saidas: 'Saídas', alertas: 'Notificações', movimentos: 'Histórico', reposicoes: 'Reposições', equipa: 'Definições'
+    painel: 'Gestão da garrafeira', inventario: 'Inventário', mapas: 'Mapas da garrafeira', carta: 'Carta de vinhos',
+    entradas: 'Entradas', saidas: 'Saídas', vendas: 'Vendas', alertas: 'Notificações', movimentos: 'Histórico', reposicoes: 'Reposições', equipa: 'Definições'
   };
-  const HISTORY_TYPES = {movimentos: Object.keys(ACTIONS), entradas: ['receive'], saidas: ['sale', 'loss'], reposicoes: ['refill']};
-  const LOW_STOCK_MAX = 8;
+  const HISTORY_TYPES = {movimentos: Object.keys(ACTIONS), vendas: ['sale'], entradas: ['receive'], saidas: ['sale', 'loss'], reposicoes: ['refill']};
+  const ROLE_LABELS = {staff:'Colaborador', viewer:'Consulta', admin:'Administrador'};
+  const LOW_STOCK_THRESHOLD = 3;
+  const OVERSTOCK_THRESHOLD = 10;
   const ICONS = {
     home: '<path d="m3 10 9-7 9 7M5 9v12h5v-7h4v7h5V9"/>',
     layers: '<path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/>',
@@ -71,9 +75,9 @@
   let loadRevision = 0;
 
   const state = {
-    ready:false, view:'painel', category:'all', region:'all', year:'all', search:'', availability:'all', menu:'all',
+    ready:false, view:'painel', category:'all', region:'all', year:'all', search:'', availability:'all', menu:null, area:'all', map:'Esquerda',
     movementSearch:'', movementType:'all', page:1, pageSize:24, busy:false,
-    wines:[], movements:[], refillHistory:[], refillRequests:[], refillSyncFailed:false,
+    wines:[], movements:[], sales:[], salesSyncFailed:false, refillHistory:[], refillRequests:[], refillSyncFailed:false,
     profiles:[], user:null, profile:null, modal:null, lastSync:null
   };
 
@@ -95,6 +99,7 @@
   };
 
   const roleAdmin = () => state.profile?.role === 'admin';
+  const readOnly = () => state.profile?.role === 'viewer';
 
   function showScreen(screen) {
     $('#loading-screen').classList.toggle('hidden',screen!=='loading');
@@ -116,7 +121,12 @@
     let t = err?.message || String(err || 'Não foi possível concluir a operação.');
     if(/invalid login credentials/i.test(t)) return 'Utilizador ou palavra-passe incorretos.';
     if(/failed to fetch|network/i.test(t)) return 'Sem ligação à base de dados. Confirma a Internet e a configuração.';
-    return t;
+    return t.replaceAll('do frigorífico', 'das arcas')
+      .replaceAll('no frigorífico', 'nas arcas')
+      .replaceAll('o frigorífico', 'as arcas')
+      .replaceAll('do armazém', 'da garrafeira')
+      .replaceAll('no armazém', 'na garrafeira')
+      .replaceAll('o armazém', 'a garrafeira');
   }
   function showLoginError(message) {
     showScreen('auth');
@@ -130,8 +140,8 @@
     closeModal();
     Object.assign(state, {
       ready:false, busy:false, view:'painel', user:null, profile:null, wines:[], profiles:[], movements:[],
-      refillHistory:[], refillRequests:[], refillSyncFailed:false,
-      lastSync:null, search:'', category:'all', region:'all', year:'all', menu:'all',
+      sales:[], salesSyncFailed:false, refillHistory:[], refillRequests:[], refillSyncFailed:false,
+      lastSync:null, search:'', category:'all', region:'all', year:'all', menu:null, area:'all', map:'Esquerda',
       availability:'all', movementSearch:'', movementType:'all', page:1
     });
     $('#main').replaceChildren();
@@ -190,6 +200,7 @@
       if (error) throw error;
       state.profile = profile;
       if (!profile?.approved) { showScreen('pending'); return; }
+      if (readOnly()) state.view = 'vendas';
       await loadRemote({first:true});
       if (state.user !== user) return;
       updateChrome();
@@ -217,6 +228,21 @@
     }
   }
 
+  async function loadSales() {
+    const sales = [];
+    const pageSize = 400;
+    let before = null;
+    while (true) {
+      const salesQuery = sb.from('stock_movements').select('*').eq('movement_type', 'sale');
+      const page = before === null ? salesQuery : salesQuery.lt('id', before);
+      const {data, error} = await page.order('id', {ascending:false}).limit(pageSize);
+      if (error) return {error};
+      sales.push(...data);
+      if (data.length < pageSize) return {data:sales};
+      before = data.at(-1).id;
+    }
+  }
+
   async function loadRemote({first=false,silent=false}={}){
     const user = state.user;
     if (!user || !state.profile?.approved) return;
@@ -226,14 +252,17 @@
       sb.from('stock_movements').select('*').order('created_at',{ascending:false}).order('id',{ascending:false}).limit(400),
       roleAdmin()?sb.from('profiles').select('*').order('created_at',{ascending:false}):Promise.resolve({data:[],error:null}),
       sb.from('stock_movements').select('*').eq('movement_type','refill').order('created_at',{ascending:false}).order('id',{ascending:false}).limit(400),
-      loadRefillRequests().catch(error => ({error}))
+      loadRefillRequests().catch(error => ({error})),
+      loadSales().catch(error => ({error}))
     ];
-    const [wines, movements, profiles, refillHistory, refills] = await Promise.all(requests);
+    const [wines, movements, profiles, refillHistory, refills, sales] = await Promise.all(requests);
     if (state.user !== user || revision !== loadRevision) return;
     const failed = [wines, movements, profiles, refillHistory].find(result => result.error);
     if (failed) throw failed.error;
     state.wines = wines.data || [];
     state.movements = movements.data || [];
+    state.salesSyncFailed = Boolean(sales.error);
+    if (!sales.error) state.sales = sales.data;
     state.profiles = profiles.data || [];
     state.refillHistory = refillHistory.data || [];
     state.refillSyncFailed = Boolean(refills.error);
@@ -292,26 +321,45 @@
 
   function getWine(id){return state.wines.find(w=>w.id===id);}
   function stockState(w){
-    if(!w.fridge_verified_at)return {type:'unknown',label:'Por conferir',help:'Falta confirmar a quantidade no frigorífico.'};
-    if(w.fridge_qty>0)return {type:'available',label:'Disponível',help:`${w.fridge_qty} garrafa(s) no frigorífico`};
-    if(!w.storage_verified_at)return {type:'unknown',label:'Verificar armazém',help:'Frigorífico vazio; stock do armazém por conferir.'};
-    if(w.storage_qty>0)return {type:'storage',label:'Repor do armazém',help:`${w.storage_qty} garrafa(s) no armazém`};
+    if(!w.fridge_verified_at)return {type:'unknown',label:'Arcas por conferir',help:'Falta confirmar a quantidade total nas arcas.'};
+    if(w.fridge_qty>0)return {type:'available',label:'Disponível',help:`${w.fridge_qty} garrafa(s) nas arcas`};
+    if(!w.storage_verified_at)return {type:'unknown',label:'Verificar garrafeira',help:'As arcas estão vazias. Falta conferir a garrafeira.'};
+    if(w.storage_qty>0)return {type:'storage',label:'Repor da garrafeira',help:`${w.storage_qty} garrafa(s) na garrafeira`};
     return {type:'soldout',label:'Sem stock',help:'Não há garrafas registadas em nenhum local.'};
   }
   function statusPill(w) {
-    const status = stockState(w);
-    return `<span class="wine-status ${status.type}">${esc(status.label)}</span>`;
+    const {kind, label} = inventoryStatus(stockAmounts(w));
+    return `<span class="wine-status ${kind}">${esc(label)}</span>`;
   }
 
   const activeWines = () => state.wines.filter(wine => !wine.archived);
   const isHistoryView = () => Object.hasOwn(HISTORY_TYPES, state.view);
-  const defaultMenu = () => state.view === 'carta' ? 'menu' : 'all';
+  const defaultMenu = () => state.view === 'carta' && !state.search.trim() ? 'menu' : 'all';
+  const selectedMenu = () => state.menu ?? defaultMenu();
+  const MENU_FILTERS = [['all', 'Todos os vinhos'], ['menu', 'Na carta'], ['extras', 'Fora da carta'], ['review', 'A confirmar']];
+  const ARCAS = {'Arca 1': 'Natural', 'Arca 2': 'Frio'};
+  const ESTANTES = {Esquerda: 4, Frente: 2, Direita: 4};
+  const AREA_FILTERS = [['all', 'Todas'], ['cellar', 'Garrafeira'], ...Object.entries(ARCAS).map(([shelf, name]) => [shelf, `${shelf} · ${name}`])];
+  const menuStatus = wine => wine.menu ? 'menu' : wine.catalog_review ? 'review' : 'extras';
+  const menuLabel = wine => MENU_FILTERS.find(([value]) => value === menuStatus(wine))[1];
+  const cellarLocations = wine => wine?.cellar_locations ?? [];
+  const isFridgeShelf = location => location.area === 'fridge';
+  const preferredLocations = wine => [...cellarLocations(wine)]
+    .sort((left, right) => Number(isFridgeShelf(right)) - Number(isFridgeShelf(left)));
+  const shelfLabel = ({shelf, position}) => Object.hasOwn(ARCAS, shelf)
+    ? `${shelf} (${ARCAS[shelf]}) · ${position}` : `${shelf} ${position}`;
+  const shelfCodes = (wine, filter = () => true) => [...new Set(preferredLocations(wine).filter(filter).map(shelfLabel))].join(' · ');
+  const wineYears = wine => {
+    const years = cellarLocations(wine).map(location => location.vintage).filter(Boolean);
+    if (!years.length && !cellarLocations(wine).length && wine.vintage_on_menu) years.push(wine.vintage_on_menu);
+    return [...new Set(years)].sort((a, b) => b - a);
+  };
   const formatCount = quantity => quantity === null ? '—' : integer.format(quantity);
   const shortRegion = wine => wine.region?.trim() || 'Sem região';
 
   const STOCK_FILTERS = [
-    ['all', 'Todas'], ['available', 'No frigorífico'], ['warehouse', 'No armazém'],
-    ['low', 'Baixo stock'], ['storage', 'A repor'], ['soldout', 'Sem stock'], ['unknown', 'Por conferir']
+    ['all', 'Todas'], ['available', 'Com stock nas arcas (total)'], ['warehouse', 'Na garrafeira'],
+    ['low', 'Baixo stock'], ['overstock', 'Stock excessivo'], ['storage', 'A repor'], ['soldout', 'Sem stock'], ['unknown', 'Por conferir']
   ];
 
   function stockAmounts(wine) {
@@ -320,52 +368,108 @@
     return {fridge, storage, total: (fridge ?? 0) + (storage ?? 0), complete: fridge !== null && storage !== null};
   }
 
+  function arcaAmounts(wine) {
+    const amounts = {'Arca 1': null, 'Arca 2': null};
+    for (const location of cellarLocations(wine)) {
+      if (isFridgeShelf(location) && Object.hasOwn(amounts, location.shelf) && location.quantity != null) {
+        amounts[location.shelf] = (amounts[location.shelf] ?? 0) + Number(location.quantity);
+      }
+    }
+    return amounts;
+  }
+
+  function quantityWarning(quantity) {
+    if (quantity > OVERSTOCK_THRESHOLD) return {kind: 'overstock', label: 'Stock excessivo'};
+    if (quantity > 0 && quantity < LOW_STOCK_THRESHOLD) return {kind: 'low', label: 'Baixo stock'};
+    return null;
+  }
+
   function inventoryStatus(stock) {
-    if (!stock.complete) return {kind: 'unknown', label: 'Por conferir'};
+    const warning = quantityWarning(stock.total);
+    if (warning) return warning;
+    if (!stock.complete) {
+      if (stock.storage > 0) return {kind: 'available', label: 'Em stock na garrafeira'};
+      if (stock.fridge > 0) return {kind: 'available', label: 'Em stock nas arcas'};
+      if (stock.storage === null && stock.fridge !== null) return {kind: 'unknown', label: 'Garrafeira por conferir'};
+      if (stock.fridge === null && stock.storage !== null) return {kind: 'unknown', label: 'Arcas por conferir'};
+      return {kind: 'unknown', label: 'Por conferir'};
+    }
     if (stock.total === 0) return {kind: 'soldout', label: 'Sem stock'};
-    if (stock.total <= LOW_STOCK_MAX) return {kind: 'low', label: 'Baixo stock'};
     if (stock.fridge === 0) return {kind: 'storage', label: 'A repor'};
     return {kind: 'available', label: 'Em stock'};
   }
 
+  function inventoryZoneStatus(stock) {
+    if (state.area === 'all') return inventoryStatus(stock);
+    if (state.area !== 'cellar') return {kind: 'unknown', label: 'Por conferir na arca'};
+    const quantity = stock.storage;
+    if (quantity === null) return {kind: 'unknown', label: 'Garrafeira por conferir'};
+    return quantityWarning(quantity) ?? (quantity > 0 ? {kind: 'available', label: 'Em stock'} : {kind: 'soldout', label: 'Sem stock'});
+  }
+
   function summarizeStock() {
-    const wines = activeWines();
     const types = Object.fromEntries(Object.keys(WINE_TYPES).map(category => [category, 0]));
     const alerts = [];
-    let fridge = 0, storage = 0, fridgeCount = 0, storageCount = 0, pending = 0, low = 0;
-    for (const wine of wines) {
+    let storage = null, pending = 0, low = 0, overstock = 0;
+    const arcaTotals = {'Arca 1': null, 'Arca 2': null};
+    for (const wine of activeWines()) {
       const stock = stockAmounts(wine);
-      if (stock.fridge !== null) { fridge += stock.fridge; fridgeCount++; }
-      if (stock.storage !== null) { storage += stock.storage; storageCount++; }
+      if (stock.storage !== null) storage = (storage ?? 0) + stock.storage;
+      // O resumo usa as mesmas quantidades dos três cartões de localização.
+      let wineTotal = stock.storage ?? 0;
+      for (const [arca, amount] of Object.entries(arcaAmounts(wine))) {
+        if (amount === null) continue;
+        arcaTotals[arca] = (arcaTotals[arca] ?? 0) + amount;
+        wineTotal += amount;
+      }
       if (!stock.complete) pending++;
-      if (Object.hasOwn(types, wine.category)) types[wine.category] += stock.total;
+      types[Object.hasOwn(types, wine.category) ? wine.category : 'por_confirmar'] += wineTotal;
       const {kind} = inventoryStatus(stock);
       if (kind === 'low') low++;
-      if (['low', 'soldout', 'storage'].includes(kind)) alerts.push({wine, stock, kind});
+      if (kind === 'overstock') overstock++;
+      if (['low', 'soldout', 'storage', 'overstock'].includes(kind)) alerts.push({wine, stock, kind});
     }
-    const priority = {soldout: 0, low: 1, storage: 2};
+    const priority = {soldout: 0, low: 1, storage: 2, overstock: 3};
     alerts.sort((a, b) => priority[a.kind] - priority[b.kind] || a.stock.total - b.stock.total || a.wine.name.localeCompare(b.wine.name, 'pt'));
-    return {wines, fridge, storage, fridgeCount, storageCount, total: fridge + storage, pending, low, types, alerts};
+    const locations = [storage, ...Object.values(arcaTotals)];
+    const knownTotals = locations.filter(quantity => quantity !== null);
+    const total = knownTotals.length ? knownTotals.reduce((sum, quantity) => sum + quantity, 0) : null;
+    return {storage, arcaTotals, total, pending, low, overstock, types, alerts};
   }
 
   function wineMatches(wine, query) {
-    return norm([wine.name, wine.region, CATEGORIES[wine.category], wine.vintage_on_menu, wine.note].join(' ')).includes(query);
+    const locations = cellarLocations(wine);
+    query = query.replace(/[()·]/g, ' ').replace(/\s+/g, ' ').trim();
+    const locationQuery = query.match(/\b(arca [12])(?: (?:natural|frio))? (?:prateleira |p ?)([1-8])\b/);
+    if (locationQuery) {
+      const [, arca, shelf] = locationQuery;
+      if (!locations.some(location => norm(location.shelf) === arca && norm(location.position) === `prateleira ${shelf}`)) return false;
+      query = query.replace(locationQuery[0], '').trim();
+    }
+    const searchable = norm([wine.name, wine.region, CATEGORIES[wine.category], ...wineYears(wine), wine.note, shelfCodes(wine),
+      ...locations.flatMap(location => [location.label, location.note])].join(' ')).replace(/[()·]/g, ' ');
+    return query.split(' ').every(term => searchable.includes(term));
   }
 
   function filteredWines() {
     const query = norm(state.search.trim());
+    const menu = selectedMenu();
     return activeWines().filter(wine => {
-      if (state.menu === 'menu' && !wine.menu || state.menu === 'extras' && wine.menu) return false;
+      if (menu !== 'all' && menu !== menuStatus(wine)) return false;
+      const locations = cellarLocations(wine);
+      if (state.area === 'cellar' && !locations.some(location => !isFridgeShelf(location)) && stockAmounts(wine).storage <= 0) return false;
+      if (Object.hasOwn(ARCAS, state.area) && !locations.some(location => isFridgeShelf(location) && location.shelf === state.area)) return false;
       if (state.category !== 'all' && wine.category !== state.category) return false;
       if (state.region !== 'all' && shortRegion(wine) !== state.region) return false;
-      if (state.year !== 'all' && String(wine.vintage_on_menu ?? 'unknown') !== state.year) return false;
+      const years = wineYears(wine).map(String);
+      if (state.year !== 'all' && !(years.length ? years : ['unknown']).includes(state.year)) return false;
       if (!wineMatches(wine, query)) return false;
       if (state.availability === 'all') return true;
       const stock = stockAmounts(wine);
-      if (state.availability === 'low') return inventoryStatus(stock).kind === 'low';
+      if (state.availability === 'low' || state.availability === 'overstock') return inventoryZoneStatus(stock).kind === state.availability;
       if (state.availability === 'available') return stock.fridge > 0;
       if (state.availability === 'warehouse') return stock.storage > 0;
-      if (state.availability === 'unknown') return !stock.complete;
+      if (state.availability === 'unknown') return state.area === 'all' ? !stock.complete : inventoryZoneStatus(stock).kind === 'unknown';
       return stockState(wine).type === state.availability;
     }).sort((a, b) => (a.sort_order ?? 9999) - (b.sort_order ?? 9999) || a.name.localeCompare(b.name, 'pt'));
   }
@@ -378,10 +482,11 @@
   function filterCount() {
     if (isHistoryView()) return Number(state.movementType !== 'all');
     return [state.category, state.region, state.year, state.availability].filter(value => value !== 'all').length
-      + Number(state.menu !== defaultMenu());
+      + Number(selectedMenu() !== defaultMenu());
   }
 
   function operationButtons() {
+    if (readOnly()) return '';
     const adding = roleAdmin()
       ? `<button class="btn btn-primary" type="button" data-action="add">${icon('plus')} Adicionar vinho</button>
          <button class="btn btn-outline" type="button" data-action="pick-wine" data-move="receive">${icon('download')} Dar entrada</button>`
@@ -394,14 +499,14 @@
   function inventoryToolbar(actions=false) {
     const wines = activeWines();
     const regions = [...new Set(wines.map(shortRegion))].sort((a, b) => a.localeCompare(b, 'pt'));
-    const years = [...new Set(wines.map(wine => wine.vintage_on_menu).filter(year => year != null))].sort((a, b) => b - a);
+    const years = [...new Set(wines.flatMap(wineYears))].sort((a, b) => b - a);
     const fields = [
       selectField('category-filter', 'Tipo', [['all', 'Todos os tipos'], ...Object.entries(CATEGORIES)], state.category),
       selectField('region-filter', 'Região', [['all', 'Todas as regiões'], ...regions.map(region => [region, region])], state.region),
       selectField('year-filter', 'Ano', [['all', 'Todos os anos'], ...years.map(year => [String(year), year]), ['unknown', 'Sem ano']], state.year),
       selectField('status-filter', 'Disponibilidade', STOCK_FILTERS, state.availability)
     ];
-    if (state.view !== 'painel') fields.push(selectField('menu-filter', 'Carta', [['all', 'Todos os vinhos'], ['menu', 'Na carta'], ['extras', 'Fora da carta']], state.menu));
+    fields.push(selectField('menu-filter', 'Carta', MENU_FILTERS, selectedMenu()));
     return `<div class="inventory-toolbar">
       <button id="filters-toggle" class="btn btn-outline filter-button" type="button" aria-controls="filter-panel" aria-expanded="false">${icon('filter')} <span id="filters-label">Filtros</span></button>
       <div id="filter-panel" class="filter-panel" data-open="false">
@@ -412,8 +517,8 @@
     </div>`;
   }
 
-  function metricTile({title, value, note, symbol, theme, filter}) {
-    return `<button class="metric-tile metric-${theme}" type="button" data-view="inventario" data-availability="${filter}">
+  function metricTile({title, value, note, symbol, theme, filter, area = 'all'}) {
+    return `<button class="metric-tile metric-${theme}" type="button" data-view="inventario" data-availability="${filter}" data-inventory-area="${area}">
       <span class="metric-icon">${icon(symbol)}</span>
       <span class="metric-content"><span class="metric-title">${title}</span>
         <strong class="metric-value">${formatCount(value)}</strong><span class="metric-note">${esc(note)}</span></span>
@@ -421,16 +526,18 @@
   }
 
   function renderMetrics(stock) {
-    const known = stock.fridgeCount > 0 || stock.storageCount > 0;
     return `<section class="metric-grid" aria-label="Resumo do stock">
-      ${metricTile({title:'Total em stock', value:known ? stock.total : null,
-        note:listCount(stock.wines.length, 'referência ativa', 'referências ativas'), symbol:'bottles', theme:'total', filter:'all'})}
-      ${metricTile({title:'No frigorífico', value:stock.fridgeCount ? stock.fridge : null,
-        note:'Garrafas conferidas', symbol:'snowflake', theme:'fridge', filter:'available'})}
-      ${metricTile({title:'Baixo stock', value:stock.low, note:`Até ${LOW_STOCK_MAX} garrafas por vinho`,
+      ${metricTile({title:'Total em stock', value:stock.total,
+        note:'Garrafeira + arcas no mapa', symbol:'bottles', theme:'total', filter:'all'})}
+      ${metricTile({title:'Garrafeira', value:stock.storage,
+        note:'Garrafas conferidas', symbol:'warehouse', theme:'storage', filter:'all', area:'cellar'})}
+      ${Object.entries(stock.arcaTotals).map(([arca, value]) => metricTile({
+        title:arca, value, note:'Garrafas no mapa', symbol:'snowflake', theme:'fridge', filter:'all', area:arca
+      })).join('')}
+      ${metricTile({title:'Baixo stock', value:stock.low, note:`De 1 a ${LOW_STOCK_THRESHOLD - 1} garrafas`,
         symbol:'alert-triangle', theme:'low', filter:'low'})}
-      ${metricTile({title:'No armazém', value:stock.storageCount ? stock.storage : null,
-        note:'Garrafas conferidas', symbol:'warehouse', theme:'storage', filter:'warehouse'})}
+      ${metricTile({title:'Stock excessivo', value:stock.overstock, note:`Mais de ${OVERSTOCK_THRESHOLD} garrafas`,
+        symbol:'bottles', theme:'overstock', filter:'overstock'})}
     </section>`;
   }
 
@@ -446,47 +553,53 @@
 
   function wineTableRow(wine, view) {
     const stock = stockAmounts(wine);
-    const summary = inventoryStatus(stock);
+    const summary = inventoryZoneStatus(stock);
     const type = WINE_TYPES[wine.category]?.label || '—';
     const category = WINE_TYPES[wine.category] ? wine.category : 'generic';
     const fridgeState = stockState(wine);
     const name = esc(wine.name);
     const id = esc(wine.id);
     const region = esc(shortRegion(wine));
-    const year = esc(wine.vintage_on_menu ?? '—');
+    const year = esc(wineYears(wine).join(' / ') || '—');
     const total = stock.complete ? formatCount(stock.total) : stock.total > 0 ? `≥ ${formatCount(stock.total)}` : '—';
-    const location = stock.fridge > 0 && stock.storage > 0 ? 'Frigorífico e armazém'
-      : stock.fridge > 0 ? 'Frigorífico' : stock.storage > 0 ? 'Armazém' : '—';
+    const shelves = shelfCodes(wine);
+    const location = [
+      stock.fridge > 0 && !cellarLocations(wine).some(isFridgeShelf) ? 'Arca por identificar' : '',
+      shelves,
+      stock.storage > 0 && !cellarLocations(wine).some(item => !isFridgeShelf(item)) ? 'Garrafeira' : ''
+    ].filter(Boolean).join(' · ');
+    const arcas = Object.entries(arcaAmounts(wine));
     const caption = view === 'carta' ? euro(wine.price_cents)
-      : view === 'inventario' ? `Frig. ${formatCount(stock.fridge)} · Arm. ${formatCount(stock.storage)}`
-      : total === '—' ? total : `${total} ${stock.total === 1 ? 'garrafa' : 'garrafas'}`;
+      : view === 'inventario' ? [`Garrafeira ${formatCount(stock.storage)}`,
+        ...arcas.filter(([, count]) => count !== null).map(([arca, count]) => `${arca} ${formatCount(count)} no mapa`)].join(' · ')
+      : total === '—' ? total : `${total} ${stock.total === 1 ? 'garrafa conferida' : 'garrafas conferidas'}`;
     const actions = {available:['sale', 'Vender'], storage:['refill', 'Repor'], soldout:['alternatives', 'Alternativas'], unknown:['count', 'Conferir']};
     const [action, actionLabel] = view === 'inventario' ? actions.unknown : actions[fridgeState.type];
 
     let counts;
     if (view === 'painel') counts = `<td class="table-count">${total}</td>
-      <td class="table-location">${location === '—' ? location : `<span>${icon('pin')}${location}</span>`}</td>`;
-    else if (view === 'inventario') counts = `<td class="table-count">${formatCount(stock.fridge)}</td><td class="table-count">${formatCount(stock.storage)}</td>`;
+      <td class="table-location">${location ? `<span>${icon('pin')}${esc(location)}</span>` : '—'}</td>`;
+    else if (view === 'inventario') counts = `<td class="table-count">${formatCount(stock.storage)}</td>${arcas.map(([, count]) => `<td class="table-count">${formatCount(count)}</td>`).join('')}`;
     else counts = `<td class="table-count">${esc(euro(wine.price_cents))}</td>`;
 
     return `<tr>
       <th scope="row" class="table-wine"><button type="button" class="wine-details" data-action="details" data-id="${id}">
         <span class="bottle-thumb type-${category}">${icon('bottle')}</span>
-        <span class="wine-identity"><strong>${name}</strong><small>${region}${wine.menu ? '' : ' · Fora da carta'}${wine.volume_ml && wine.volume_ml !== 750 ? ` · ${esc(wine.volume_ml)} ml` : ''}</small><small class="compact-count">${esc(caption)}</small></span>
+        <span class="wine-identity"><strong>${name}</strong><small>${region} · ${esc(menuLabel(wine))}${wine.volume_ml && wine.volume_ml !== 750 ? ` · ${esc(wine.volume_ml)} ml` : ''}</small>${shelves ? `<small class="wine-shelf${view === 'painel' ? ' wine-shelf-compact' : ''}">${esc(shelves)}</small>` : ''}<small class="compact-count">${year === '—' ? '' : year + ' · '}${esc(caption)}</small></span>
       </button></th>
       <td class="table-type"><span class="type-chip type-${category}">${esc(type)}</span></td>
       <td class="table-year">${year}</td>
       ${counts}
-      <td class="table-status">${statusBadge(view === 'carta' ? {kind:fridgeState.type, label:fridgeState.label} : summary)}</td>
+      <td class="table-status">${statusBadge(summary)}</td>
       <td class="table-action">${view === 'painel'
         ? `<button type="button" class="row-more" data-action="details" data-id="${id}" aria-label="Opções de ${name}">${icon('more')}</button>`
-        : `<button type="button" class="btn btn-outline table-action-button" data-action="${action}" data-id="${id}" aria-label="${actionLabel} · ${name}">${actionLabel}</button>`}</td>
+        : readOnly() ? '' : `<button type="button" class="btn btn-outline table-action-button" data-action="${action}" data-id="${id}" aria-label="${actionLabel} · ${name}">${actionLabel}</button>`}</td>
     </tr>`;
   }
 
   function wineTable(wines, view) {
-    const extra = view === 'painel' ? '<th scope="col" class="table-count">Stock</th><th scope="col" class="table-location">Localização</th>'
-      : view === 'inventario' ? '<th scope="col" class="table-count">Frigorífico</th><th scope="col" class="table-count">Armazém</th>'
+    const extra = view === 'painel' ? '<th scope="col" class="table-count">Stock<small>Conferido</small></th><th scope="col" class="table-location">Localização</th>'
+      : view === 'inventario' ? '<th scope="col" class="table-count">Garrafeira<small>Conferido</small></th><th scope="col" class="table-count">Arca 1<small>Mapa</small></th><th scope="col" class="table-count">Arca 2<small>Mapa</small></th>'
       : '<th scope="col" class="table-count">Preço</th>';
     return `<table class="stock-table table-${view}" aria-label="${view === 'carta' ? 'Carta de vinhos' : 'Estado do inventário'}">
       <thead><tr><th scope="col" class="table-wine">Vinho</th><th scope="col" class="table-type">Tipo</th>
@@ -497,7 +610,7 @@
   }
 
   function chartPanel(stock) {
-    const known = stock.fridgeCount > 0 || stock.storageCount > 0;
+    const known = stock.total !== null;
     let offset = 0;
     const stops = [];
     const legend = Object.entries(WINE_TYPES).map(([category, {label, color}]) => {
@@ -514,11 +627,11 @@
       : stops.length ? stops[0].split(' ')[0] : '#e9ddd3';
     return `<section class="dash-panel chart-panel" aria-labelledby="chart-title">
       ${sectionHead('chart-title', 'Stock por tipo', 'chart')}
-      <div class="chart-content" data-total="${stock.total}">
+      <div class="chart-content" data-total="${stock.total ?? 0}">
         <div class="stock-donut" style="--chart-fill:${fill}" aria-hidden="true"><div class="donut-center">
-          <strong>${formatCount(known ? stock.total : null)}</strong><span>Garrafas<br>conferidas</span>
+          <strong>${formatCount(stock.total)}</strong><span>Garrafas<br>registadas</span>
         </div></div>
-        <ul class="chart-legend" aria-label="Garrafas conferidas por tipo de vinho">${legend}</ul>
+        <ul class="chart-legend" aria-label="Garrafas registadas por tipo de vinho">${legend}</ul>
       </div>
     </section>`;
   }
@@ -527,8 +640,8 @@
     if (!alerts.length) return `<p class="empty-list">${state.search.trim() && !preview ? 'Sem resultados para esta pesquisa.' : 'Sem alertas no stock conferido.'}</p>`;
     return `<ul class="stock-alerts">${alerts.map(({wine, stock, kind}) => `<li>
       <button type="button" class="stock-alert alert-${kind}" data-action="details" data-id="${esc(wine.id)}">
-        ${icon('alert-triangle')}<span class="stock-alert-name"><strong>${esc(wine.name)}</strong><small>${esc(shortRegion(wine))}</small></span>
-        <span class="stock-alert-amount">${kind === 'storage' ? 'A repor' : kind === 'soldout' ? 'Sem stock' : listCount(stock.total, 'garrafa', 'garrafas')}</span>
+        ${icon('alert-triangle')}<span class="stock-alert-name"><strong>${esc(wine.name)}</strong><small>${esc([shortRegion(wine), shelfCodes(wine)].filter(Boolean).join(' · '))}</small></span>
+        <span class="stock-alert-amount">${kind === 'storage' ? 'A repor' : kind === 'soldout' ? 'Sem stock' : `${kind === 'overstock' ? 'Stock excessivo · ' : ''}${listCount(stock.total, 'garrafa', 'garrafas')}`}</span>
       </button>
     </li>`).join('')}</ul>`;
   }
@@ -564,18 +677,19 @@
       const name = wine?.name || request.wine_id;
       const quantity = listCount(request.quantity, 'garrafa', 'garrafas');
       const blocked = !wine || wine.archived ? 'Vinho arquivado'
-        : !wine.storage_verified_at ? 'Armazém por conferir'
-        : wine.storage_qty < request.quantity ? 'Stock insuficiente no armazém' : '';
+        : !wine.storage_verified_at ? 'Garrafeira por conferir'
+        : wine.storage_qty < request.quantity ? 'Stock insuficiente na garrafeira' : '';
       return `<li class="refill-row">
         <span class="refill-icon">${icon('snowflake')}</span>
         <div class="refill-copy">
           <button type="button" class="refill-wine" data-action="details" data-id="${esc(request.wine_id)}">${esc(name)}</button>
           <p>Repor ${quantity} · Venda de ${esc(request.actor_name)}</p>
+          <p class="wine-shelf">${esc(shelfCodes(wine, location => !isFridgeShelf(location)) || 'Prateleira por identificar')}</p>
           <time datetime="${esc(request.created_at)}">${esc(fmtTime(request.created_at))}</time>
           ${blocked ? `<p class="refill-warning">${blocked}</p>` : ''}
         </div>
-        <button type="button" class="btn btn-outline refill-check" data-action="confirm-refill" data-id="${esc(request.id)}"
-          aria-label="Confirmar reposição de ${quantity} de ${esc(name)}" ${blocked ? 'disabled' : ''}>${icon('check')} Reposto</button>
+        ${readOnly() ? '' : `<button type="button" class="btn btn-outline refill-check" data-action="confirm-refill" data-id="${esc(request.id)}"
+          aria-label="Confirmar reposição de ${quantity} de ${esc(name)}" ${blocked ? 'disabled' : ''}>${icon('check')} Reposto</button>`}
       </li>`;
     }).join('')}</ul>`;
   }
@@ -620,7 +734,7 @@
     const result = $('#list-results');
     if (!result) return;
     const history = isHistoryView();
-    const preview = state.view === 'painel';
+    const preview = state.view === 'painel' && !state.search.trim() && filterCount() === 0;
     const end = state.page * state.pageSize;
     const list = history ? filteredMovements() : filteredWines();
     const query = (history ? state.movementSearch : state.search).trim();
@@ -632,9 +746,11 @@
 
     const counter = $('#result-count');
     const count = history ? listCount(list.length, 'movimento', 'movimentos') : listCount(list.length, 'vinho', 'vinhos');
-    counter.textContent = query || filters ? count : '';
+    const salesView = state.view === 'vendas';
+    counter.textContent = salesView ? `${listCount(list.length, 'venda', 'vendas')} · ${listCount(list.reduce((sum, sale) => sum + Number(sale.quantity), 0), 'garrafa vendida', 'garrafas vendidas')}`
+      : query || filters || state.area !== 'all' ? count : '';
     if (!list.length) {
-      const empty = state.view === 'reposicoes' ? 'Ainda sem reposições.' : 'Ainda sem movimentos.';
+      const empty = salesView ? 'Ainda sem vendas.' : state.view === 'reposicoes' ? 'Ainda sem reposições.' : 'Ainda sem movimentos.';
       result.innerHTML = `<p class="empty-list">${history && !query && !filters ? empty : 'Sem resultados.'}</p>`;
       return;
     }
@@ -656,7 +772,7 @@
       : '';
     const links = Object.keys(HISTORY_TYPES).map(view => `<button type="button" class="history-tab" data-view="${view}" ${state.view === view ? 'aria-current="page"' : ''}>${VIEW_TITLES[view]}</button>`);
     const canReceive = state.view === 'entradas' && roleAdmin();
-    const canSell = state.view === 'saidas';
+    const canSell = !readOnly() && ['vendas', 'saidas'].includes(state.view);
     return `<div class="history-toolbar"><nav class="history-tabs" aria-label="Tipo de movimento">${links.join('')}</nav>
       ${operations}${canReceive || canSell
         ? `<button class="btn btn-primary" type="button" data-action="pick-wine" data-move="${canReceive ? 'receive' : 'sale'}">${icon(canReceive ? 'download' : 'log-out')} ${canReceive ? 'Dar entrada' : 'Registar venda'}</button>`
@@ -666,16 +782,188 @@
 
   function renderListView() {
     return `<section class="list-view" aria-labelledby="section-title">
+      ${state.view === 'inventario' ? `<div class="inventory-areas" role="group" aria-label="Zona do inventário">${AREA_FILTERS.map(([value, label]) => `<button type="button" class="btn btn-outline" data-action="inventory-area" data-area="${value}" aria-pressed="${state.area === value}">${label}</button>`).join('')}<button type="button" class="btn btn-outline inventory-map-link" data-view="mapas">${icon('pin')} Ver mapas</button></div>` : ''}
       ${isHistoryView() ? renderHistoryToolbar() : inventoryToolbar(state.view === 'inventario')}
+      ${state.view === 'vendas' && state.salesSyncFailed ? '<p class="refill-warning" role="status">Não foi possível atualizar as vendas.</p>' : ''}
       <p id="result-count" class="result-count" role="status"></p>
       <div id="list-results" class="${isHistoryView() ? '' : 'dash-panel inventory-list'}"></div>
     </section>`;
   }
 
+  function buildMap(zone) {
+    const cold = Object.hasOwn(ARCAS, zone);
+    const columns = cold ? 2 : ESTANTES[zone];
+    const title = cold ? `${zone} · ${ARCAS[zone]}` : `Estante da ${zone.toLowerCase()}`;
+    const cells = Array.from({length: cold ? 8 : columns * 5}, (_, i) => {
+      const code = cold ? `Prateleira ${i + 1}` : `${'ABCD'[i % columns]}${Math.floor(i / columns) + 1}`;
+      return {code, entries: []};
+    });
+    const byPosition = new Map(cells.map(cell => [cell.code, cell.entries]));
+    for (const wine of activeWines()) {
+      for (const location of cellarLocations(wine)) {
+        if (location.shelf !== zone || isFridgeShelf(location) !== cold) continue;
+        const entries = byPosition.get(location.position);
+        if (!entries) continue;
+        const name = location.label || wine.name;
+        const quantity = location.quantity == null ? '' : listCount(location.quantity, 'garrafa', 'garrafas');
+        const boxes = location.boxes == null ? '' : listCount(location.boxes, 'caixa', 'caixas');
+        const meta = [location.vintage, wine.volume_ml === 1500 ? '1,5 L' : '', quantity, boxes, location.note].filter(Boolean).join(' · ');
+        entries.push({id: wine.id, name, meta, bottles: Number(location.quantity ?? 0)});
+      }
+    }
+    const entries = cells.flatMap(cell => cell.entries);
+    const bottles = entries.reduce((sum, entry) => sum + entry.bottles, 0);
+    const refs = new Set(entries.map(entry => entry.id)).size;
+    return {title, columns, cells, cold, bottles, refs};
+  }
+
+  function mapWineList(entries) {
+    return `<ul class="map-wines">${entries.map(entry => `<li>
+      <button type="button" data-action="details" data-id="${esc(entry.id)}">
+        <strong>${esc(entry.name)}</strong>${entry.meta ? `<small>${esc(entry.meta)}</small>` : ''}
+      </button></li>`).join('')}</ul>`;
+  }
+
+  function mapCellCount(entries, cold) {
+    if (!entries.length) return 'Por confirmar';
+    const bottles = entries.reduce((sum, entry) => sum + entry.bottles, 0);
+    return cold && bottles ? listCount(bottles, 'garrafa', 'garrafas') : listCount(entries.length, 'registo', 'registos');
+  }
+
+  function renderMapPanel(map) {
+    const {title, columns, cells, cold, bottles, refs} = map;
+    const info = [listCount(refs, 'vinho no mapa', 'vinhos no mapa'), cold ? listCount(bottles, 'garrafa registada', 'garrafas registadas') : ''].filter(Boolean).join(' · ');
+    const cols = cold ? '' : `<div class="map-columns" aria-hidden="true">${'ABCD'.slice(0, columns).split('').map(letter => `<span>${letter}</span>`).join('')}</div>`;
+    return `<div class="map-board" style="--map-columns:${columns}">
+      <div class="map-board-head"><div><h2 id="map-title">${esc(title)}</h2><p>${esc(info)}</p></div>
+      <button type="button" class="btn map-image-button" data-action="map-image">${icon('file-text')} Ver imagem</button></div>
+      <div class="map-board-body">${cols}<div class="map-grid">
+      ${cells.map(({code, entries}) => `<article class="map-cell${entries.length ? '' : ' map-cell-unchecked'}">
+        <button type="button" class="map-cell-open" data-action="map-position" data-position="${esc(code)}">
+          <strong>${esc(code)}</strong><small>${mapCellCount(entries, cold)}</small>
+        </button>${entries.length ? mapWineList(entries) : ''}</article>`).join('')}
+      </div><p class="map-caption">${cold ? 'Quantidades do levantamento das arcas.' : 'Vista de frente. Filas de cima para baixo e colunas da esquerda para a direita.'}
+        <span class="map-touch-hint">Toca numa posição para ver os vinhos.</span></p></div>
+    </div>`;
+  }
+
+  function renderMaps() {
+    const zones = Object.keys(ESTANTES).concat(Object.keys(ARCAS));
+    return `<section class="maps-view" aria-labelledby="section-title">
+      <div class="map-areas" role="group" aria-label="Escolher mapa">
+        ${zones.map(zone => `<button type="button" class="btn btn-outline" data-action="map-zone" data-zone="${zone}" aria-pressed="${zone === state.map}" aria-controls="map-panel">${icon(Object.hasOwn(ARCAS, zone) ? 'snowflake' : 'warehouse')} ${zone}${ARCAS[zone] ? ` · ${ARCAS[zone]}` : ''}</button>`).join('')}
+      </div>
+      <section id="map-panel" aria-labelledby="map-title">${renderMapPanel(buildMap(state.map))}</section>
+    </section>`;
+  }
+
+  function openMapPosition(position) {
+    const map = buildMap(state.map);
+    const cell = map.cells.find(item => item.code === position);
+    if (!cell) return;
+    openModal(position, map.title, cell.entries.length ? mapWineList(cell.entries) : '<p class="helper-text">Posição por confirmar.</p>');
+  }
+
+  function drawMapImage(map) {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw Error('A imagem não está disponível neste navegador.');
+    const root = getComputedStyle(document.documentElement);
+    const color = name => root.getPropertyValue(`--${name}`).trim();
+    const margin = 44, gap = 18, inset = 22;
+    const width = map.columns === 4 ? 1760 : 1320;
+    const cardWidth = (width - 2 * margin - (map.columns - 1) * gap) / map.columns;
+    const fonts = {name: '700 22px "DM Sans", sans-serif', meta: '400 20px "DM Sans", sans-serif'};
+    function wrap(text, font) {
+      ctx.font = font;
+      const lines = [];
+      let line = '';
+      for (const word of text.split(/\s+/).filter(Boolean)) {
+        const candidate = line ? `${line} ${word}` : word;
+        if (line && ctx.measureText(candidate).width > cardWidth - 2 * inset) {
+          lines.push(line);
+          line = word;
+        } else line = candidate;
+      }
+      if (line) lines.push(line);
+      return lines;
+    }
+    const rows = [];
+    for (let i = 0; i < map.cells.length; i += map.columns) {
+      const cells = map.cells.slice(i, i + map.columns).map(cell => ({...cell, lines: cell.entries.map(entry => ({
+        name: wrap(entry.name, fonts.name), meta: wrap(entry.meta, fonts.meta)
+      }))}));
+      const height = Math.max(...cells.map(cell => 76 + cell.lines.reduce((h, entry) => h + 27 * entry.name.length + 24 * entry.meta.length + 14, 0)));
+      rows.push({cells, height});
+    }
+    const start = map.cold ? 154 : 188;
+    canvas.width = width;
+    canvas.height = start + rows.reduce((y, row) => y + row.height + gap, 0) + 52;
+    ctx.textBaseline = 'top';
+    function rectangle(x, y, w, h, fill) { ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); }
+    function line(text, x, y, font, fill, maxWidth) {
+      ctx.font = font;
+      ctx.fillStyle = fill;
+      ctx.fillText(text, x, y, maxWidth ?? width - x - margin);
+    }
+    rectangle(0, 0, width, canvas.height, color('paper'));
+    rectangle(0, 0, width, 134, color('dark'));
+    line('SILAS VINO', margin, 25, fonts.meta, color('light'));
+    line(map.title, margin, 56, '400 54px "DM Serif Text", Georgia, serif', color('light'));
+    if (!map.cold) {
+      for (let col = 0; col < map.columns; col++) {
+        line('ABCD'[col], margin + col * (cardWidth + gap) + inset, 149, '700 24px "DM Sans", sans-serif', color('wine'));
+      }
+    }
+    let y = start;
+    for (const row of rows) {
+      row.cells.forEach((cell, col) => {
+        const x = margin + col * (cardWidth + gap);
+        rectangle(x, y, cardWidth, row.height, color('white'));
+        rectangle(x, y, cardWidth, 52, color('accent-bg'));
+        line(cell.code, x + inset, y + 13, '400 26px "DM Serif Text", Georgia, serif', color('wine-dark'));
+        const label = mapCellCount(cell.entries, map.cold);
+        ctx.font = fonts.meta;
+        line(label, x + cardWidth - inset - ctx.measureText(label).width, y + 16, fonts.meta, color('muted'));
+        let textY = y + 63;
+        for (const entry of cell.lines) {
+          for (const value of entry.name) { line(value, x + inset, textY, fonts.name, color('ink'), cardWidth - 2 * inset); textY += 27; }
+          for (const value of entry.meta) { line(value, x + inset, textY, fonts.meta, color('muted'), cardWidth - 2 * inset); textY += 24; }
+          textY += 14;
+        }
+      });
+      y += row.height + gap;
+    }
+    line('Quantidades do levantamento · Inventário Silas Vino', margin, y + 2, fonts.meta, color('muted'));
+    return canvas.toDataURL('image/png');
+  }
+
+  async function openMapImage(button) {
+    if (button.hasAttribute('aria-busy')) return;
+    const zone = state.map, user = state.user;
+    button.setAttribute('aria-busy', 'true');
+    try {
+      if (document.fonts) await Promise.all(['700 22px "DM Sans"', '400 54px "DM Serif Text"'].map(font => document.fonts.load(font)));
+      if (!button.isConnected || state.view !== 'mapas' || state.map !== zone || state.user !== user) return;
+      const map = buildMap(zone);
+      const data = drawMapImage(map);
+      openModal(map.title, '', `<div class="map-image-preview">
+        <a class="btn btn-primary" id="map-image-download" download="Silas-Vino-${norm(zone).replaceAll(' ', '-')}.png">${icon('download')} Descarregar PNG</a>
+        <img id="map-image-preview" alt="${esc(`Imagem do mapa · ${map.title}`)}">
+      </div>`, true);
+      $('#map-image-preview').src = data;
+      $('#map-image-download').href = data;
+    } catch (error) {
+      toast(errorMessage(error), 'error');
+    } finally {
+      button.removeAttribute('aria-busy');
+    }
+  }
+
   function filteredMovements() {
     const types = HISTORY_TYPES[state.view];
     const query = norm(state.movementSearch.trim());
-    const movements = state.view === 'reposicoes' ? state.refillHistory : state.movements;
+    const movements = state.view === 'vendas' ? state.sales : state.view === 'reposicoes' ? state.refillHistory : state.movements;
     return movements.filter(movement => {
       if (!types.includes(movement.movement_type)) return false;
       if (state.movementType !== 'all' && movement.movement_type !== state.movementType) return false;
@@ -692,14 +980,14 @@
     </summary><div class="history-details">
       ${m.actor_name ? `<p><b>Registado por</b> ${esc(m.actor_name)}</p>` : ''}
       ${m.note ? `<p><b>Nota</b> ${esc(m.note)}</p>` : ''}
-      ${m.location ? `<p><b>Localização</b> ${m.location === 'storage' ? 'Armazém' : 'Frigorífico'}</p>` : ''}
+      ${m.location ? `<p><b>Localização</b> ${esc(STOCK_LOCATION_LABELS[m.location] ?? m.location)}</p>` : ''}
       ${!m.actor_name && !m.note && !m.location ? '<p>Sem detalhes adicionais.</p>' : ''}
     </div></details></li>`;
   }
 
   function renderEquipa(){if(!roleAdmin())return renderListView();
     return `
-      <div class="panel"><div class="panel-head"><div><h2>Colaboradores</h2><p>${state.profiles.length||1} contas visíveis</p></div></div><div class="panel-body" style="padding-top:5px">${state.profiles.map(p=>`<div class="team-row"><span class="avatar">${esc((p.display_name||'SV').slice(0,2).toUpperCase())}</span><div class="team-info"><strong>${esc(p.display_name)}</strong><small>${p.approved?'Acesso autorizado':'Aguarda aprovação'} ${p.id===state.profile.id?'· Esta conta':''}</small></div><span class="mini-pill ${p.approved?'ok':'warning'}">${p.approved?'Ativo':'Pendente'}</span><div class="team-row-actions">${p.id===state.profile.id?'<span class="muted" style="font-size:11px">Administrador atual</span>':`<select aria-label="Papel do colaborador" id="role-${esc(p.id)}"><option value="staff" ${p.role==='staff'?'selected':''}>Colaborador</option><option value="admin" ${p.role==='admin'?'selected':''}>Administrador</option></select><button class="btn btn-small ${p.approved?'btn-outline':'btn-primary'}" data-action="user-update" data-id="${esc(p.id)}" data-approved="${p.approved?'false':'true'}">${p.approved?'Suspender':'Aprovar'}</button><button class="btn btn-small btn-outline" data-action="user-role" data-id="${esc(p.id)}">Guardar papel</button>`}</div></div>`).join('')}</div></div>
+      <div class="panel"><div class="panel-head"><div><h2>Colaboradores</h2><p>${state.profiles.length||1} contas visíveis</p></div></div><div class="panel-body" style="padding-top:5px">${state.profiles.map(p=>`<div class="team-row"><span class="avatar">${esc((p.display_name||'SV').slice(0,2).toUpperCase())}</span><div class="team-info"><strong>${esc(p.display_name)}</strong><small>${p.approved?'Acesso autorizado':'Aguarda aprovação'} ${p.id===state.profile.id?'· Esta conta':''}</small></div><span class="mini-pill ${p.approved?'ok':'warning'}">${p.approved?'Ativo':'Pendente'}</span><div class="team-row-actions">${p.id===state.profile.id?'<span class="muted" style="font-size:11px">Administrador atual</span>':`<select aria-label="Papel do colaborador" id="role-${esc(p.id)}">${Object.entries(ROLE_LABELS).map(([role, label]) => `<option value="${role}" ${p.role === role ? 'selected' : ''}>${label}</option>`).join('')}</select><button class="btn btn-small ${p.approved?'btn-outline':'btn-primary'}" data-action="user-update" data-id="${esc(p.id)}" data-approved="${p.approved?'false':'true'}">${p.approved?'Suspender':'Aprovar'}</button><button class="btn btn-small btn-outline" data-action="user-role" data-id="${esc(p.id)}">Guardar papel</button>`}</div></div>`).join('')}</div></div>
       <div class="settings-block"><h3>Cópias de segurança</h3><p>Exporta um ficheiro com a carta, as quantidades e os movimentos disponíveis para esta conta. Guarda o ficheiro num local seguro.</p><div class="setting-buttons"><button class="btn btn-outline" data-action="backup">${icon('download')} Exportar cópia JSON</button><button class="btn btn-outline" data-action="export">${icon('file-text')} Inventário CSV</button></div></div>`;
   }
   function render() {
@@ -708,14 +996,14 @@
     const stock = summarizeStock();
     const search = $('#search-input');
     const history = isHistoryView();
-    const prompt = history ? 'Pesquisar movimentos' : state.view === 'alertas' ? 'Pesquisar vinho ou colaborador' : 'Pesquisar vinho ou região';
+    const prompt = state.view === 'vendas' ? 'Pesquisar vendas por vinho ou colaborador' : history ? 'Pesquisar movimentos' : state.view === 'alertas' ? 'Pesquisar vinho ou colaborador' : 'Pesquisar vinho ou prateleira';
     $('#section-title').textContent = VIEW_TITLES[state.view];
-    $('#main-search').classList.toggle('hidden', state.view === 'equipa');
+    $('#main-search').classList.toggle('hidden', state.view === 'equipa' || state.view === 'mapas');
     search.placeholder = prompt + '…';
     search.setAttribute('aria-label', prompt);
     search.value = history ? state.movementSearch : state.search;
 
-    const views = {painel: () => renderDashboard(stock), alertas: () => renderAlerts(stock), equipa: renderEquipa};
+    const views = {painel: () => renderDashboard(stock), alertas: () => renderAlerts(stock), equipa: renderEquipa, mapas: renderMaps};
     $('#main').innerHTML = (views[state.view] || renderListView)();
     if (expandedFilters && $('#filters-toggle')) setFiltersOpen(true);
     updateResults();
@@ -729,9 +1017,10 @@
     $('#alert-bell').setAttribute('aria-label', pendingCount
       ? `Notificações · ${listCount(pendingCount, 'reposição pendente', 'reposições pendentes')}` : 'Notificações');
     $('#export-history').classList.toggle('hidden', !history);
+    $('#export-history-label').textContent = state.view === 'vendas' ? 'Exportar vendas' : 'Exportar histórico';
     $$('#primary-nav [data-view], #mobile-nav [data-view], #alert-bell, .options-popover [data-view]').forEach(button => {
       const current = button.dataset.view === state.view
-        || (button.closest('#mobile-nav') && button.dataset.view === 'movimentos' && history);
+        || (button.closest('#mobile-nav') && button.dataset.view === 'movimentos' && history && state.view !== 'vendas');
       if (current) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
     });
@@ -744,7 +1033,7 @@
     $('#filter-panel').dataset.open = String(open);
   }
 
-  function navTo(view, availability) {
+  function navTo(view, availability, area = 'all') {
     if (!state.ready || !Object.hasOwn(VIEW_TITLES, view)) return;
     if (view === 'equipa' && !roleAdmin()) return;
     $('#options-menu').open = false;
@@ -754,8 +1043,10 @@
       setFiltersOpen(false);
       if (view === 'alertas' || state.view === 'alertas') state.search = '';
       if (view === 'reposicoes') state.movementSearch = '';
+      if (view === 'mapas' && Object.hasOwn(ARCAS, state.area)) state.map = state.area;
       state.view = view;
-      state.menu = defaultMenu();
+      state.menu = null;
+      state.area = view === 'inventario' ? area : 'all';
       state.movementType = 'all';
       if (availability && STOCK_FILTERS.some(([option]) => option === availability)) {
         Object.assign(state, {category:'all', region:'all', year:'all', search:'', availability});
@@ -796,7 +1087,7 @@
 
   function stockBoxes(w, locations=['fridge', 'storage']) {
     const boxes = locations.map(location => {
-      const label = location === 'fridge' ? 'Frigorífico' : 'Armazém';
+      const label = STOCK_LOCATION_LABELS[location];
       const quantity = w[location + '_verified_at'] ? w[location + '_qty'] : 'Por conferir';
       return `<div class="stock-box"><span>${label}</span><strong>${quantity}</strong></div>`;
     });
@@ -804,12 +1095,13 @@
   }
 
   function openWinePicker(action) {
+    if (readOnly()) return;
     const receiving = action === 'receive';
     if (receiving && !roleAdmin()) return;
     const wines = activeWines().filter(wine => receiving || (wine.fridge_verified_at && wine.fridge_qty > 0));
     const title = receiving ? 'Dar entrada' : 'Registar venda';
     if (!wines.length) {
-      openModal(title, '', `<p class="modal-summary">${receiving ? 'Adiciona um vinho para registar a entrada.' : 'Confere o stock do frigorífico para poder registar uma venda.'}</p>
+      openModal(title, '', `<p class="modal-summary">${receiving ? 'Adiciona um vinho para registar a entrada.' : 'Confere o stock das arcas para poder registar uma venda.'}</p>
         <div class="modal-actions"><button class="btn btn-primary" type="button" data-view="inventario">Ver inventário</button></div>`);
       return;
     }
@@ -820,7 +1112,7 @@
       const query = norm(field.value.trim());
       const matches = wines.filter(wine => wineMatches(wine, query)).slice(0, 8);
       results.innerHTML = matches.map(wine => `<button type="button" data-action="${action}" data-id="${esc(wine.id)}">
-        <span><strong>${esc(wine.name)}</strong><small>${esc(shortRegion(wine))}</small></span>${icon('arrow-right')}
+        <span><strong>${esc(wine.name)}</strong><small>${esc([shortRegion(wine), shelfCodes(wine)].filter(Boolean).join(' · '))}</small></span>${icon('arrow-right')}
       </button>`).join('') || '<p class="empty-list">Sem resultados.</p>';
     };
     field.addEventListener('input', update);
@@ -829,6 +1121,7 @@
   }
 
   function openMove(w, action='sale') {
+    if (readOnly()) return;
     if (!w || !Object.hasOwn(ACTIONS, action)) return;
     if (action === 'sale' && (!w.fridge_verified_at || w.fridge_qty === 0)) {
       if (!w.fridge_verified_at) return openMove(w, 'count');
@@ -856,8 +1149,8 @@
     const receiveStorage = action === 'receive' && !w.fridge_verified_at && w.storage_verified_at;
     const preferredLocation = countStorage || receiveStorage ? 'storage' : 'fridge';
     const verifiedQuantity = location => w[location + '_verified_at'] ? w[location + '_qty'] : 0;
-    const choices = hasLocation ? `<label class="field full">Localização<select name="location" id="move-location">
-      <option value="fridge">Frigorífico</option><option value="storage" ${preferredLocation === 'storage' ? 'selected' : ''}>Armazém</option>
+    const choices = hasLocation ? `<label class="field full">${isCount ? 'Contagem' : isLoss ? 'Origem' : 'Destino'}<select name="location" id="move-location">
+      <option value="fridge">${STOCK_LOCATION_LABELS.fridge}</option><option value="storage" ${preferredLocation === 'storage' ? 'selected' : ''}>${STOCK_LOCATION_LABELS.storage}</option>
     </select></label>` : '';
     const quantity = isCount
       ? `<label class="field full">Garrafas contadas<input id="move-count" name="count" type="number" inputmode="numeric" min="0" max="100000" step="1" required value="${verifiedQuantity(preferredLocation)}"></label>`
@@ -866,7 +1159,9 @@
       ? '<label class="field full">Motivo da quebra<textarea name="note" maxlength="500" minlength="3" required></textarea></label>'
       : '<details class="form-disclosure full"><summary>Adicionar nota</summary><label class="field"><span class="sr-only">Nota</span><textarea name="note" maxlength="500"></textarea></label></details>';
     const confirm = isSale ? 'Confirmar venda' : isCount ? 'Guardar contagem' : 'Confirmar';
+    const mappedShelves = shelfCodes(w, location => isSale ? isFridgeShelf(location) : action !== 'refill' || !isFridgeShelf(location));
     openModal(ACTIONS[action], w.name, `${stockBoxes(w, isSale ? ['fridge'] : ['fridge', 'storage'])}
+      ${mappedShelves ? `<p class="wine-shelf">${esc(mappedShelves)}</p>` : ''}
       <form id="movement-form" class="movement-form" data-wine="${esc(w.id)}" data-kind="${esc(action)}">
         <div class="form-grid">${choices}${quantity}${note}</div>
         <div class="modal-actions"><button class="btn btn-outline" type="button" data-close-modal>Cancelar</button><button class="btn btn-primary" type="submit" id="move-submit">${confirm}</button></div>
@@ -885,25 +1180,39 @@
       : type === 'storage' ? button('refill', 'Repor', true)
       : type === 'soldout' ? button('alternatives', 'Alternativas', true) : '';
     const refill = type !== 'storage' && w.storage_verified_at && w.fridge_verified_at && w.storage_qty > 0 ? button('refill', 'Repor') : '';
-    const specs = [`${w.volume_ml || 750} ml`, w.vintage_on_menu ? `Colheita ${w.vintage_on_menu}` : '', !w.menu ? 'Fora da carta' : ''].filter(Boolean).join(' · ');
-    const extras = `${button('return', 'Devolver ao armazém')}${button('loss', 'Registar quebra')}${roleAdmin() ? button('receive', 'Nova entrada') + button('edit', 'Editar vinho') : ''}`;
+    const specs = [`${w.volume_ml || 750} ml`, wineYears(w).join(' / '), menuLabel(w)].filter(Boolean).join(' · ');
+    const locations = preferredLocations(w);
+    const mappedShelves = locations.length ? `<section class="mapped-shelves">
+      <h3 class="modal-subheading">Localizações</h3>
+      <ul>${locations.map(location => {
+        const pieces = [
+          location.label, location.vintage, location.quantity ? listCount(location.quantity, 'garrafa', 'garrafas') : '',
+          location.boxes ? listCount(location.boxes, 'caixa', 'caixas') : '', location.note
+        ].filter(Boolean);
+        return `<li><strong>${esc(shelfLabel(location))}</strong> <span>${esc(pieces.join(' · '))}</span></li>`;
+      }).join('')}</ul>
+      <p class="helper-text">As quantidades por prateleira são as do levantamento.</p>
+    </section>` : '';
+    const extras = `${button('return', ACTIONS.return)}${button('loss', 'Registar quebra')}${roleAdmin() ? button('receive', 'Nova entrada') + button('edit', 'Editar vinho') : ''}`;
     openModal(w.name, [CATEGORIES[w.category], w.region].filter(Boolean).join(' · '), `
       <div class="wine-detail-line"><span class="details-price">${esc(euro(w.price_cents))}</span>${statusPill(w)}</div>
       ${stockBoxes(w)}
-      <div class="details-actions">${mainAction}${refill}${button('count', 'Conferir', !mainAction)}</div>
+      ${mappedShelves}
+      ${readOnly() ? '' : `<div class="details-actions">${mainAction}${refill}${button('count', 'Conferir', !mainAction)}</div>`}
       <details class="form-disclosure"><summary>Mais sobre o vinho</summary><p class="helper-text">${esc(specs)}</p>
       ${w.note ? `<p class="helper-text">${esc(w.note)}</p>` : ''}
       ${w.legacy_qty != null ? `<p class="helper-text">Levantamento antigo · ${w.legacy_qty} garrafa(s). O stock atual está no topo.</p>` : ''}</details>
-      <details class="form-disclosure"><summary>Outras operações</summary><div class="details-actions">${extras}</div></details>`);
+      ${readOnly() ? '' : `<details class="form-disclosure"><summary>Outras operações</summary><div class="details-actions">${extras}</div></details>`}`);
   }
   function openAlternatives(w){const options=state.wines.filter(x=>x.menu&&!x.archived&&x.id!==w.id&&x.category===w.category&&x.fridge_verified_at&&x.fridge_qty>0).slice(0,6);
-    openModal('Vinho indisponível',w.name,`<div class="batch-hint warning">${icon('alert-triangle')} <span>${esc(stockState(w).help)}</span></div><h3 class="modal-subheading">Alternativas da mesma categoria</h3>${options.length?options.map(x=>`<div class="alert-row"><span class="alert-indicator">${icon('wine')}</span><div class="alert-copy"><strong>${esc(x.name)}</strong><small>${esc(x.region)} · ${x.fridge_qty} no frigorífico</small></div><strong style="white-space:nowrap;font-size:12px">${esc(euro(x.price_cents))}</strong><button class="btn btn-small btn-outline" data-action="details" data-id="${esc(x.id)}">Ver</button></div>`).join(''):'<p class="helper-text">Nenhuma alternativa da mesma categoria tem stock confirmado no frigorífico.</p>'}`);
+    openModal('Vinho indisponível',w.name,`<div class="batch-hint warning">${icon('alert-triangle')} <span>${esc(stockState(w).help)}</span></div><h3 class="modal-subheading">Alternativas da mesma categoria</h3>${options.length?options.map(x=>`<div class="alert-row"><span class="alert-indicator">${icon('wine')}</span><div class="alert-copy"><strong>${esc(x.name)}</strong><small>${esc(x.region)} · ${x.fridge_qty} nas arcas</small></div><strong style="white-space:nowrap;font-size:12px">${esc(euro(x.price_cents))}</strong><button class="btn btn-small btn-outline" data-action="details" data-id="${esc(x.id)}">Ver</button></div>`).join(''):'<p class="helper-text">Nenhuma alternativa da mesma categoria tem stock confirmado nas arcas.</p>'}`);
   }
   function openEditor(w=null){if(!roleAdmin()){toast('Apenas o administrador pode editar o catálogo.','warning');return;}
     const d=w||{id:'',name:'',category:'tinto',region:'',price_cents:null,menu:true,volume_ml:750,note:'',archived:false};
-    openModal(w?'Editar vinho':'Adicionar vinho',w?`${CATEGORIES[w.category]} · ${w.region}`:'Nova referência no catálogo',`<form id="wine-editor" data-id="${esc(d.id)}"><div class="form-grid"><label class="field full">Nome / gama<input name="name" type="text" maxlength="180" value="${esc(d.name)}" required placeholder="Ex.: Quinta do Paral — Reserva"></label><label class="field">Categoria<select name="category">${Object.entries(CATEGORIES).map(([k,v])=>`<option value="${k}" ${d.category===k?'selected':''}>${esc(v)}</option>`).join('')}</select></label><label class="field">Região<input name="region" value="${esc(d.region)}" placeholder="Ex.: Douro"></label><label class="field">Preço (€)<input name="price" type="number" min="0" step="0.01" inputmode="decimal" value="${d.price_cents==null?'':(d.price_cents/100).toFixed(2)}" placeholder="Sem preço"></label><label class="field">Formato (ml)<input name="volume" type="number" min="1" step="1" value="${d.volume_ml||750}"></label><label class="field full">Observações<textarea name="note" maxlength="500" placeholder="Gama, características ou informação útil">${esc(d.note||'')}</textarea></label><label class="check-field full"><input name="menu" type="checkbox" ${d.menu?'checked':''}> Disponível na carta do restaurante</label><label class="check-field full"><input name="archived" type="checkbox" ${d.archived?'checked':''}> Arquivar referência (não apagar o histórico)</label></div><p class="helper-text">Anos diferentes do mesmo vinho são geridos como uma única referência; reservas e garrafas de formatos diferentes devem permanecer separadas.</p><div class="modal-actions"><button class="btn btn-outline" type="button" data-close-modal>Cancelar</button><button class="btn btn-primary" type="submit">Guardar vinho ${icon('check')}</button></div></form>`,true);
+    openModal(w?'Editar vinho':'Adicionar vinho',w?`${CATEGORIES[w.category]} · ${w.region}`:'Nova referência no catálogo',`<form id="wine-editor" data-id="${esc(d.id)}"><div class="form-grid"><label class="field full">Nome / gama<input name="name" type="text" maxlength="180" value="${esc(d.name)}" required placeholder="Ex.: Quinta do Paral — Reserva"></label><label class="field">Categoria<select name="category">${Object.entries(CATEGORIES).map(([k,v])=>`<option value="${k}" ${d.category===k?'selected':''}>${esc(v)}</option>`).join('')}</select></label><label class="field">Região<input name="region" value="${esc(d.region)}" placeholder="Ex.: Douro"></label><label class="field">Preço (€)<input name="price" type="number" min="0" step="0.01" inputmode="decimal" value="${d.price_cents==null?'':(d.price_cents/100).toFixed(2)}" placeholder="Sem preço"></label><label class="field">Formato (ml)<input name="volume" type="number" min="1" step="1" value="${d.volume_ml||750}"></label><label class="field full">Observações<textarea name="note" maxlength="500" placeholder="Gama, características ou informação útil">${esc(d.note||'')}</textarea></label><label class="check-field full"><input name="menu" type="checkbox" ${d.menu?'checked':''}> Disponível na carta do restaurante</label><label class="check-field full"><input name="archived" type="checkbox" ${d.archived?'checked':''}> Arquivar referência (não apagar o histórico)</label></div><p class="helper-text">Confirma a gama, a colheita e o formato no levantamento antes de alterar uma referência.</p><div class="modal-actions"><button class="btn btn-outline" type="button" data-close-modal>Cancelar</button><button class="btn btn-primary" type="submit">Guardar vinho ${icon('check')}</button></div></form>`,true);
   }
   async function doMovement(fd,form){
+    if (readOnly()) throw new Error('Esta conta tem acesso de consulta.');
     const wineId=form.dataset.wine;const type=form.dataset.kind;const p_location=String(fd.get('location')||'fridge');
     const p_amount=type==='count'?1:Number(fd.get('amount'));const p_count=type==='count'?Number(fd.get('count')):null;
     const p_note=String(fd.get('note')||'').trim();
@@ -914,6 +1223,7 @@
     await loadRemote({silent:true}).catch(() => updateChrome('offline'));
   }
   async function confirmRefill(button) {
+    if (readOnly()) return;
     const saleId = button.dataset.id;
     if (state.busy || !state.refillRequests.some(request => request.id === saleId)) return;
     const user = state.user;
@@ -955,18 +1265,27 @@
   function download(filename,text,mime){const blob=new Blob([text],{type:mime});const url=URL.createObjectURL(blob);let a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);}
   function csv(rows){return '\ufeff'+rows.map(r=>r.map(csvEscape).join(';')).join('\r\n');}
   function exportStock(){
-    const rows=[['Vinho','Categoria','Região','Na carta','Formato (ml)','Preço (€)','Frigorífico','Frigorífico confirmado','Armazém','Armazém confirmado']];
-    state.wines.filter(w=>!w.archived).forEach(w=>rows.push([w.name,CATEGORIES[w.category],w.region,w.menu?'Sim':'Não',w.volume_ml,w.price_cents==null?'':(w.price_cents/100).toFixed(2).replace('.',','),w.fridge_verified_at?w.fridge_qty:'',w.fridge_verified_at?'Sim':'Não',w.storage_verified_at?w.storage_qty:'',w.storage_verified_at?'Sim':'Não']));
+    const rows = [['Vinho','Categoria','Região','Carta','Formato (ml)','Preço (€)','Arcas (total conjunto)','Total das arcas conferido','Garrafeira','Garrafeira conferida','Prateleiras','Arca 1 (mapa)','Arca 2 (mapa)']];
+    for (const wine of activeWines()) {
+      const stock = stockAmounts(wine);
+      const arcas = arcaAmounts(wine);
+      const price = wine.price_cents == null ? '' : (wine.price_cents / 100).toFixed(2).replace('.', ',');
+      rows.push([wine.name, CATEGORIES[wine.category], wine.region, menuLabel(wine), wine.volume_ml, price,
+        stock.fridge, stock.fridge === null ? 'Não' : 'Sim', stock.storage, stock.storage === null ? 'Não' : 'Sim',
+        shelfCodes(wine), arcas['Arca 1'], arcas['Arca 2']]);
+    }
     download('silas-vino-stock-'+new Date().toISOString().slice(0,10)+'.csv',csv(rows),'text/csv;charset=utf-8');toast('Inventário exportado.');
   }
-  function exportHistory(){const rows=[['Data','Vinho','Tipo','Quantidade','Localização','Frigorífico antes','Frigorífico depois','Armazém antes','Armazém depois','Colaborador','Nota']];
-    const movements = state.view === 'reposicoes' ? state.refillHistory : state.movements;
-    movements.forEach(m=>rows.push([m.created_at,getWine(m.wine_id)?.name||m.wine_id,ACTIONS[m.movement_type]||m.movement_type,m.quantity,m.location,m.before_fridge_qty,m.after_fridge_qty,m.before_storage_qty,m.after_storage_qty,m.actor_name,m.note]));
-    download('silas-vino-movimentos-'+new Date().toISOString().slice(0,10)+'.csv',csv(rows),'text/csv;charset=utf-8');toast('Histórico exportado.');
+  function exportHistory(){const rows=[['Data','Vinho','Tipo','Quantidade','Localização','Total das arcas antes','Total das arcas depois','Garrafeira antes','Garrafeira depois','Colaborador','Nota']];
+    const movements = state.view === 'vendas' ? state.sales : state.view === 'reposicoes' ? state.refillHistory : state.movements;
+    movements.forEach(m=>rows.push([m.created_at,getWine(m.wine_id)?.name||m.wine_id,ACTIONS[m.movement_type]||m.movement_type,m.quantity,STOCK_LOCATION_LABELS[m.location]??m.location,m.before_fridge_qty,m.after_fridge_qty,m.before_storage_qty,m.after_storage_qty,m.actor_name,m.note]));
+    const salesOnly = state.view === 'vendas';
+    download('silas-vino-' + (salesOnly ? 'vendas' : 'movimentos') + '-' + new Date().toISOString().slice(0,10) + '.csv', csv(rows), 'text/csv;charset=utf-8');
+    toast(salesOnly ? 'Vendas exportadas.' : 'Histórico exportado.');
   }
   function exportBackup(){download('silas-vino-backup-'+new Date().toISOString().slice(0,10)+'.json',JSON.stringify({exported_at:new Date().toISOString(),wines:state.wines,movements:state.movements,profiles:state.profiles},null,2),'application/json');toast('Cópia exportada.');}
   function resetFilters() {
-    Object.assign(state, {category:'all', region:'all', year:'all', availability:'all', menu:defaultMenu(), page:1});
+    Object.assign(state, {category:'all', region:'all', year:'all', availability:'all', menu:null, area:'all', page:1});
     render();
     const toggle = $('#filters-toggle');
     if (toggle.getClientRects().length) toggle.focus();
@@ -1006,6 +1325,8 @@
     if (e.target.id !== 'search-input') return;
     if (isHistoryView()) state.movementSearch = e.target.value;
     else state.search = e.target.value;
+    const menuFilter = $('#menu-filter');
+    if (menuFilter) menuFilter.value = selectedMenu();
     state.page = 1;
     updateResults();
   }
@@ -1019,13 +1340,28 @@
       $('summary', menu).focus();
     }
     if(el.hasAttribute('data-close-modal')){closeModal();return;}
-    if(el.dataset.view){navTo(el.dataset.view, el.dataset.availability);return;}
+    if(el.dataset.view){navTo(el.dataset.view, el.dataset.availability, el.dataset.inventoryArea);return;}
     if (el.id === 'filters-toggle') { setFiltersOpen(el.getAttribute('aria-expanded') === 'false'); return; }
     if(el.id==='refresh-btn'){await refresh();return;}
     if(el.id==='signout'||el.id==='pending-signout'){await signout();return;}
     if(el.id==='pending-reload'){if(state.user)await loadUser(state.user);return;}
     let action=el.dataset.action;if(!action)return;
     if (action === 'confirm-refill') { await confirmRefill(el); return; }
+    if (action === 'map-zone') {
+      state.map = el.dataset.zone;
+      $$('[data-action="map-zone"]').forEach(button => button.setAttribute('aria-pressed', button === el));
+      $('#map-panel').innerHTML = renderMapPanel(buildMap(state.map));
+      return;
+    }
+    if (action === 'map-position') { openMapPosition(el.dataset.position); return; }
+    if (action === 'map-image') { await openMapImage(el); return; }
+    if (action === 'inventory-area') {
+      state.area = el.dataset.area;
+      state.page = 1;
+      $$('[data-action="inventory-area"]').forEach(button => button.setAttribute('aria-pressed', button === el));
+      updateResults();
+      return;
+    }
     const w=getWine(el.dataset.id);
     if(['sale','refill','return','receive','count','loss'].includes(action)){openMove(w,action);return;}
     if(action==='details'){openDetails(w);return;}
@@ -1092,6 +1428,7 @@
       if (e.key === '/' && state.ready && !state.modal && !e.ctrlKey && !e.metaKey && !['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) {
         e.preventDefault();
         if (state.view === 'equipa') navTo('painel');
+        if (state.view === 'mapas') navTo('inventario');
         $('#search-input').focus();
       }
     });

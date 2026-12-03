@@ -251,6 +251,9 @@ h1, h2 { font-family: var(--serif); font-weight: 400; }
 .list-view > * + * { margin-top: 12px; }
 
 .btn { display: inline-flex; justify-content: center; align-items: center; gap: 7px; min-height: 41px; padding: 6px 11px; border: 1px solid transparent; border-radius: 8px; background: var(--white); font-size: 13px; font-weight: 650; line-height: 1.2; text-align: center; }
+.btn.quick-sale { min-height: 44px; background: #f0d7b4; color: #42221d; white-space: nowrap; }
+.btn.quick-sale:hover { background: #ffe9cc; }
+.quick-sale-compact { display: none; }
 .btn svg { width: 16px; height: 16px; }
 .btn-outline { border-color: #bb9098; color: var(--wine-dark); background: transparent; }
 .btn-outline:hover { border-color: var(--wine); background: #f5e6e4; }
@@ -468,6 +471,7 @@ h1, h2 { font-family: var(--serif); font-weight: 400; }
 .wine-picker-results strong, .wine-picker-results small { display: block; }
 .wine-picker-results small { color: var(--muted); font-size: 12px; }
 .wine-picker-results svg { width: 16px; height: 16px; color: var(--wine); }
+.wine-picker-more { width: 100%; margin-top: 9px; }
 
 .modal-root { position: fixed; z-index: 40; inset: 0; display: grid; place-items: center; padding: 15px; background: rgb(20 18 13 / 60%); }
 .modal { width: min(100%, 510px); max-height: calc(100dvh - 30px); overflow: auto; overscroll-behavior: contain; background: var(--white); border: 1px solid var(--line); border-radius: 12px; }
@@ -603,6 +607,9 @@ h1, h2 { font-family: var(--serif); font-weight: 400; }
   .heading-group { grid-area: 1 / 1; gap: 7px; }
   .heading-group h1 { font-size: clamp(21px, 6.1vw, 30px); letter-spacing: -.018em; }
   .masthead-tools { grid-area: 1 / 2; gap: 2px; }
+  .btn.quick-sale { gap: 4px; padding-inline: 8px; font-size: 12px; }
+  .quick-sale-label { display: none; }
+  .quick-sale-compact { display: inline; }
   .header-icon, .options-menu > summary { width: 36px; height: 36px; }
   .header-icon svg, .options-menu > summary svg { width: 21px; height: 21px; }
   .search-wrap { grid-area: 2 / 1 / 3 / 3; max-width: none; min-height: 42px; }

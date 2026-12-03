@@ -297,6 +297,7 @@
     account.textContent = state.profile?.display_name || 'Colaborador';
     account.classList.remove('hidden');
     $('#signout').classList.remove('hidden');
+    $('#quick-sale').hidden = readOnly();
     $('#new-wine').classList.toggle('hidden', !roleAdmin());
     $('#last-sync').textContent = state.lastSync ? 'Sincronizado · ' + fmtTime(state.lastSync) : 'A aguardar sincronização';
     $('#last-sync').classList.remove('hidden');
@@ -1098,24 +1099,43 @@
     if (readOnly()) return;
     const receiving = action === 'receive';
     if (receiving && !roleAdmin()) return;
-    const wines = activeWines().filter(wine => receiving || (wine.fridge_verified_at && wine.fridge_qty > 0));
+    const wines = activeWines();
+    if (!receiving) wines.sort((a, b) => Number(stockState(b).type === 'available') - Number(stockState(a).type === 'available'));
     const title = receiving ? 'Dar entrada' : 'Registar venda';
     if (!wines.length) {
-      openModal(title, '', `<p class="modal-summary">${receiving ? 'Adiciona um vinho para registar a entrada.' : 'Confere o stock das arcas para poder registar uma venda.'}</p>
+      openModal(title, '', `<p class="modal-summary">Ainda não há vinhos ativos no catálogo.</p>
         <div class="modal-actions"><button class="btn btn-primary" type="button" data-view="inventario">Ver inventário</button></div>`);
       return;
     }
-    openModal(title, '', '<label class="field">Escolher vinho<input id="wine-picker-search" type="search" placeholder="Pesquisar vinho ou região…" autocomplete="off"></label><div id="wine-picker-results" class="wine-picker-results"></div>');
+    openModal(title, '', `<label class="field">Escolher vinho<input id="wine-picker-search" type="search" placeholder="Pesquisar vinho, região ou localização…" autocomplete="off"></label>
+      <p class="helper-text" id="wine-picker-count" role="status"></p>
+      <div id="wine-picker-results" class="wine-picker-results"></div>
+      <button id="wine-picker-more" class="btn btn-outline wine-picker-more" type="button" hidden>Mostrar mais vinhos</button>`);
     const field = $('#wine-picker-search');
     const results = $('#wine-picker-results');
+    const more = $('#wine-picker-more');
+    const pageSize = 12;
+    let limit = pageSize;
     const update = () => {
       const query = norm(field.value.trim());
-      const matches = wines.filter(wine => wineMatches(wine, query)).slice(0, 8);
-      results.innerHTML = matches.map(wine => `<button type="button" data-action="${action}" data-id="${esc(wine.id)}">
-        <span><strong>${esc(wine.name)}</strong><small>${esc([shortRegion(wine), shelfCodes(wine)].filter(Boolean).join(' · '))}</small></span>${icon('arrow-right')}
-      </button>`).join('') || '<p class="empty-list">Sem resultados.</p>';
+      const matches = wines.filter(wine => wineMatches(wine, query));
+      $('#wine-picker-count').textContent = listCount(matches.length, 'vinho', 'vinhos');
+      more.hidden = limit >= matches.length;
+      results.innerHTML = matches.slice(0, limit).map(wine => {
+        const saleStatus = receiving ? '' : stockState(wine).label;
+        const description = [saleStatus, shortRegion(wine), shelfCodes(wine)].filter(Boolean).join(' · ');
+        return `<button type="button" data-action="${action}" data-id="${esc(wine.id)}">
+          <span><strong>${esc(wine.name)}</strong><small>${esc(description)}</small></span>${icon('arrow-right')}
+        </button>`;
+      }).join('') || '<p class="empty-list">Sem resultados.</p>';
     };
-    field.addEventListener('input', update);
+    field.addEventListener('input', () => { limit = pageSize; update(); });
+    more.addEventListener('click', () => {
+      const next = limit;
+      limit += pageSize;
+      update();
+      $$('button', results)[next]?.focus();
+    });
     update();
     field.focus();
   }
@@ -1123,10 +1143,12 @@
   function openMove(w, action='sale') {
     if (readOnly()) return;
     if (!w || !Object.hasOwn(ACTIONS, action)) return;
-    if (action === 'sale' && (!w.fridge_verified_at || w.fridge_qty === 0)) {
-      if (!w.fridge_verified_at) return openMove(w, 'count');
-      if (w.storage_verified_at && w.storage_qty > 0) return openMove(w, 'refill');
-      return openAlternatives(w);
+    const requestedSale = action === 'sale';
+    if (requestedSale) {
+      const {type} = stockState(w);
+      if (type === 'soldout') return openAlternatives(w);
+      if (type === 'unknown') action = 'count';
+      if (type === 'storage') action = 'refill';
     }
     if (action === 'receive' && !roleAdmin()) {
       toast('Só os administradores podem registar novas entradas.', 'warning');
@@ -1162,7 +1184,7 @@
     const mappedShelves = shelfCodes(w, location => isSale ? isFridgeShelf(location) : action !== 'refill' || !isFridgeShelf(location));
     openModal(ACTIONS[action], w.name, `${stockBoxes(w, isSale ? ['fridge'] : ['fridge', 'storage'])}
       ${mappedShelves ? `<p class="wine-shelf">${esc(mappedShelves)}</p>` : ''}
-      <form id="movement-form" class="movement-form" data-wine="${esc(w.id)}" data-kind="${esc(action)}">
+      <form id="movement-form" class="movement-form" data-wine="${esc(w.id)}" data-kind="${esc(action)}"${requestedSale && !isSale ? ' data-continue-sale' : ''}>
         <div class="form-grid">${choices}${quantity}${note}</div>
         <div class="modal-actions"><button class="btn btn-outline" type="button" data-close-modal>Cancelar</button><button class="btn btn-primary" type="submit" id="move-submit">${confirm}</button></div>
       </form>`);
@@ -1392,9 +1414,14 @@
     if(e.target.id!=='movement-form'&&e.target.id!=='wine-editor')return;
     e.preventDefault();if(state.busy)return;
     let form=e.target;const fd=new FormData(form),btn=$('[type=submit]',form);state.busy=true;btn.disabled=true;
+    const modal = state.modal;
     try{
       if(form.id==='movement-form') {const t=form.dataset.kind;await doMovement(fd,form);toast(t==='sale'?'Venda registada. Reposição enviada para o sino.':t==='count'?'Contagem guardada.':'Stock atualizado com sucesso.');}
       else{await saveWine(fd,form);toast('Referência guardada na carta.');}
+      if (form.hasAttribute('data-continue-sale') && state.modal === modal) {
+        const wine = getWine(form.dataset.wine);
+        if (wine?.fridge_verified_at && wine.fridge_qty > 0) { openMove(wine, 'sale'); return; }
+      }
       closeModal();render();
     }catch(err){toast(errorMessage(err),'error');}
     finally{state.busy=false;if(btn.isConnected)btn.disabled=false;}

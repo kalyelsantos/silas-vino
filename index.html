@@ -7,10 +7,10 @@
   <meta name="description" content="Carta de vinhos e gestão de stock da garrafeira do Silas Chef.">
   <title>Garrafeira · Silas Chef</title>
   <link rel="icon" href="assets/favicon.png" type="image/png">
-  <link rel="stylesheet" href="style.css?v=15">
+  <link rel="stylesheet" href="style.css?v=16">
   <script defer src="config.js"></script>
   <script defer src="assets/supabase-2.119.0.js"></script>
-  <script defer src="app.js?v=17"></script>
+  <script defer src="app.js?v=18"></script>
 </head>
 <body>
   <div id="loading-screen" class="loading-screen" role="status" aria-live="polite">
@@ -76,6 +76,9 @@
             <kbd class="search-shortcut" aria-hidden="true">/</kbd>
           </label>
           <div class="masthead-tools">
+            <button id="quick-sale" class="btn quick-sale" type="button" data-action="pick-wine" data-move="sale" aria-label="Registar venda" hidden>
+              <span data-icon="log-out"></span><span class="quick-sale-label">Registar venda</span><span class="quick-sale-compact">Venda</span>
+            </button>
             <button id="alert-bell" class="header-icon" data-view="alertas" type="button" aria-label="Notificações"><span data-icon="bell"></span><span id="bell-refill-count" class="notification-count" aria-hidden="true" hidden></span></button>
             <details id="options-menu" class="options-menu">
               <summary title="Mais opções" aria-label="Mais opções"><span data-icon="user"></span></summary>

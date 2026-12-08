@@ -16,13 +16,13 @@
     sobremesa: {label: 'Sobremesa', color: '#66765f'},
     por_confirmar: {label: 'A confirmar', color: '#77716e'}
   };
-  const ACTIONS = { sale: 'Venda', refill: 'Repor arcas', return: 'Devolver à garrafeira', receive: 'Nova entrada', loss: 'Quebra / perda', count: 'Contagem física' };
+  const ACTIONS = { sale: 'Venda', refill: 'Repor arcas', return: 'Devolver à garrafeira', receive: 'Nova entrada', loss: 'Quebra / perda', count: 'Contagem física', move: 'Mudança de prateleira', remove: 'Retirada de stock' };
   const STOCK_LOCATION_LABELS = {fridge: 'Arcas (total conjunto)', storage: 'Garrafeira'};
   const VIEW_TITLES = {
     painel: 'Gestão da garrafeira', inventario: 'Inventário', mapas: 'Mapas da garrafeira', carta: 'Carta de vinhos',
     entradas: 'Entradas', saidas: 'Saídas', vendas: 'Vendas', alertas: 'Notificações', movimentos: 'Histórico', reposicoes: 'Reposições', equipa: 'Definições'
   };
-  const HISTORY_TYPES = {movimentos: Object.keys(ACTIONS), vendas: ['sale'], entradas: ['receive'], saidas: ['sale', 'loss'], reposicoes: ['refill']};
+  const HISTORY_TYPES = {movimentos: Object.keys(ACTIONS), vendas: ['sale'], entradas: ['receive'], saidas: ['sale', 'loss', 'remove'], reposicoes: ['refill']};
   const ROLE_LABELS = {staff:'Colaborador', viewer:'Consulta', admin:'Administrador'};
   const LOW_STOCK_THRESHOLD = 3;
   const OVERSTOCK_THRESHOLD = 10;
@@ -374,18 +374,26 @@
 
   function liveShelfLocations(wine) {
     const locations = cellarLocations(wine);
-    if (!wine.fridge_verified_at) return locations;
-    const arcas = locations.filter(isFridgeShelf).sort((a, b) =>
-      a.shelf.localeCompare(b.shelf, 'pt') || a.position.localeCompare(b.position, 'pt', {numeric:true}));
-    if (!arcas.length) return locations;
-    const mapped = arcas.reduce((sum, location) => sum + Number(location.quantity ?? 0), 0);
-    let removed = Math.max(0, mapped - wine.fridge_qty);
-    const quantities = new Map(arcas.map(location => {
-      const amount = Number(location.quantity ?? 0);
-      const debit = Math.min(amount, removed);
-      removed -= debit;
-      return [location, amount - debit];
-    }));
+    const quantities = new Map();
+    const stock = stockAmounts(wine);
+    for (const area of ['fridge', 'storage']) {
+      const total = stock[area];
+      if (total === null) continue;
+      const inArea = locations.filter(location => isFridgeShelf(location) === (area === 'fridge') && location.quantity != null)
+        .sort((a, b) => {
+          const left = `${a.shelf} ${a.position}`;
+          const right = `${b.shelf} ${b.position}`;
+          return left < right ? -1 : Number(left > right);
+        });
+      const mapped = inArea.reduce((sum, location) => sum + Number(location.quantity), 0);
+      let removed = Math.max(0, mapped - total);
+      for (const location of inArea) {
+        const amount = Number(location.quantity);
+        const debit = Math.min(amount, removed);
+        removed -= debit;
+        quantities.set(location, amount - debit);
+      }
+    }
     return locations.map(location => quantities.has(location) ? {...location, quantity:quantities.get(location)} : location);
   }
 
@@ -849,7 +857,7 @@
     });
     const byPosition = new Map(cells.map(cell => [cell.code, cell.entries]));
     for (const wine of activeWines()) {
-      for (const location of (cold ? liveShelfLocations(wine) : cellarLocations(wine))) {
+      for (const location of liveShelfLocations(wine)) {
         if (location.shelf !== zone || isFridgeShelf(location) !== cold) continue;
         const entries = byPosition.get(location.position);
         if (!entries) continue;
@@ -891,7 +899,7 @@
         <button type="button" class="map-cell-open" data-action="map-position" data-position="${esc(code)}">
           <strong>${esc(code)}</strong><small>${mapCellCount(entries, cold)}</small>
         </button>${entries.length ? mapWineList(entries) : ''}</article>`).join('')}
-      </div><p class="map-caption">${cold ? 'Quantidades do levantamento das arcas.' : 'Vista de frente. Filas de cima para baixo e colunas da esquerda para a direita.'}
+      </div><p class="map-caption">${cold ? 'Quantidades registadas nas prateleiras das arcas.' : 'Vista de frente. Filas de cima para baixo e colunas da esquerda para a direita.'}
         <span class="map-touch-hint">Toca numa posição para ver os vinhos.</span></p></div>
     </div>`;
   }
@@ -910,7 +918,10 @@
     const map = buildMap(state.map);
     const cell = map.cells.find(item => item.code === position);
     if (!cell) return;
-    openModal(position, map.title, cell.entries.length ? mapWineList(cell.entries) : '<p class="helper-text">Posição por confirmar.</p>');
+    const wines = cell.entries.length ? mapWineList(cell.entries) : '<p class="helper-text">Nenhum vinho registado nesta posição.</p>';
+    const add = roleAdmin() ? `<div class="modal-actions"><button type="button" class="btn btn-primary" data-action="map-add"
+      data-zone="${esc(state.map)}" data-position="${esc(position)}">${icon('plus')} Adicionar vinho aqui</button></div>` : '';
+    openModal(position, map.title, wines + add);
   }
 
   function drawMapImage(map) {
@@ -1281,7 +1292,8 @@
       : type === 'soldout' ? button('alternatives', 'Alternativas', true) : '';
     const refill = type !== 'storage' && w.storage_verified_at && w.fridge_verified_at && w.storage_qty > 0 ? button('refill', 'Repor') : '';
     const specs = [`${w.volume_ml || 750} ml`, wineYears(w).join(' / '), menuLabel(w)].filter(Boolean).join(' · ');
-    const locations = liveShelfLocations(w).sort((left, right) => Number(isFridgeShelf(right)) - Number(isFridgeShelf(left)));
+    const locations = liveShelfLocations(w).map((location, index) => ({...location, index}))
+      .sort((left, right) => Number(isFridgeShelf(right)) - Number(isFridgeShelf(left)));
     const mappedShelves = locations.length ? `<section class="mapped-shelves">
       <h3 class="modal-subheading">Localizações</h3>
       <ul>${locations.map(location => {
@@ -1289,9 +1301,15 @@
           location.label, location.vintage, location.quantity != null ? listCount(location.quantity, 'garrafa', 'garrafas') : '',
           location.boxes ? listCount(location.boxes, 'caixa', 'caixas') : '', location.note
         ].filter(Boolean);
-        return `<li><strong>${esc(shelfLabel(location))}</strong> <span>${esc(pieces.join(' · '))}</span></li>`;
+        const verified = isFridgeShelf(location) ? w.fridge_verified_at : w.storage_verified_at;
+        const controls = !readOnly() && !w.archived && verified && location.quantity > 0
+          ? `<div class="details-actions">${['move', 'remove'].map(action => {
+            const label = action === 'move' ? 'Mover' : 'Retirar';
+            return `<button type="button" class="btn btn-small btn-outline" data-action="shelf-${action}"
+              data-id="${id}" data-shelf-index="${location.index}" data-revision="${esc(w.updated_at)}" aria-label="${label} de ${esc(shelfLabel(location))}">${label}</button>`;
+          }).join('')}</div>` : '';
+        return `<li><strong>${esc(shelfLabel(location))}</strong> <span>${esc(pieces.join(' · '))}</span>${controls}</li>`;
       }).join('')}</ul>
-      <p class="helper-text">Na Garrafeira, as quantidades por prateleira são as do levantamento.</p>
     </section>` : '';
     const extras = `${button('return', ACTIONS.return)}${button('loss', 'Registar quebra')}${roleAdmin() ? button('receive', 'Nova entrada') + button('edit', 'Editar vinho') : ''}`;
     openModal(w.name, [CATEGORIES[w.category], w.region].filter(Boolean).join(' · '), `
@@ -1325,7 +1343,7 @@
     </select></label>`;
   }
 
-  function bindReceiptLocation(form) {
+  function bindReceiptLocation(form, preset = null) {
     const {receive_area:area, receive_estante:estante, receive_position:position} = form.elements;
     const refresh = () => {
       const storage = area.value === 'storage';
@@ -1345,7 +1363,12 @@
     };
     area.addEventListener('change', refresh);
     estante.addEventListener('change', refresh);
+    if (preset) {
+      area.value = Object.hasOwn(ARCAS, preset.shelf) ? preset.shelf : 'storage';
+      if (area.value === 'storage') estante.value = preset.shelf;
+    }
     refresh();
+    if (preset) position.value = preset.position;
   }
 
   function receiptDestination(fd) {
@@ -1356,11 +1379,46 @@
     return {p_zone, p_position};
   }
 
-  function openEditor(w=null){if(!roleAdmin()){toast('Apenas o administrador pode editar o catálogo.','warning');return;}
+  function openShelfChange(wine, index, removing) {
+    if (!wine || wine.archived || readOnly()) return;
+    const source = liveShelfLocations(wine)[index];
+    if (!source || !(source.quantity > 0)) return;
+    const count = listCount(source.quantity, 'garrafa registada', 'garrafas registadas');
+    openModal(removing ? 'Retirar garrafas' : 'Mover garrafas', wine.name, `
+      <form id="shelf-change" data-id="${esc(wine.id)}" data-index="${index}" data-revision="${esc(wine.updated_at)}" data-remove="${removing}">
+        <p class="modal-summary"><strong>${esc(shelfLabel(source))}</strong> · ${count}</p>
+        <div class="form-grid">
+          <label class="field full">Garrafas a ${removing ? 'retirar' : 'mover'}
+            <input name="amount" type="number" inputmode="numeric" min="1" max="${Math.min(10000, source.quantity)}" step="1" value="1" required>
+          </label>
+          ${removing ? '<label class="field full">Motivo da retirada<textarea name="note" maxlength="400" required></textarea></label>' : receiptLocationFields()}
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn btn-outline" data-close-modal>Cancelar</button>
+          <button type="submit" class="btn btn-primary">${removing ? 'Confirmar retirada' : 'Guardar mudança'}</button>
+        </div>
+      </form>`);
+    if (!removing) bindReceiptLocation($('#shelf-change'), source);
+  }
+
+  async function saveShelfChange(fd, form) {
+    const removing = form.dataset.remove === 'true';
+    const destination = removing ? null : receiptDestination(fd);
+    const {error} = await sb.rpc('change_inventory_shelf', {
+      p_wine_id:form.dataset.id, p_source_index:Number(form.dataset.index), p_expected_at:form.dataset.revision,
+      p_amount:Number(fd.get('amount')), p_destination_shelf:destination?.p_zone ?? null,
+      p_destination_position:destination?.p_position ?? null, p_note:removing ? String(fd.get('note')).trim() : null
+    });
+    if (error) throw error;
+    await loadRemote({silent:true}).catch(() => updateChrome('offline'));
+    toast(removing ? 'Garrafas retiradas do stock.' : 'Prateleira atualizada.');
+  }
+
+  function openEditor(w=null, preset=null){if(!roleAdmin()){toast('Apenas o administrador pode editar o catálogo.','warning');return;}
     const d=w||{id:'',name:'',category:'tinto',region:'',price_cents:null,menu:true,volume_ml:750,note:'',archived:false};
     openModal(w?'Editar vinho':'Adicionar vinho',w?`${CATEGORIES[w.category]} · ${w.region}`:'Nova referência no catálogo',`<form id="wine-editor" data-id="${esc(d.id)}"><div class="form-grid"><label class="field full">Nome / gama<input name="name" type="text" maxlength="180" value="${esc(d.name)}" required placeholder="Ex.: Quinta do Paral — Reserva"></label><label class="field">Categoria<select name="category">${Object.entries(CATEGORIES).map(([k,v])=>`<option value="${k}" ${d.category===k?'selected':''}>${esc(v)}</option>`).join('')}</select></label><label class="field">Região<input name="region" value="${esc(d.region)}" placeholder="Ex.: Douro"></label><label class="field">Preço (€)<input name="price" type="number" min="0" step="0.01" inputmode="decimal" value="${d.price_cents==null?'':(d.price_cents/100).toFixed(2)}" placeholder="Sem preço"></label><label class="field">Formato (ml)<input name="volume" type="number" min="1" step="1" value="${d.volume_ml||750}"></label><label class="field full">Observações<textarea name="note" maxlength="500" placeholder="Gama, características ou informação útil">${esc(d.note||'')}</textarea></label><label class="check-field full"><input name="menu" type="checkbox" ${d.menu?'checked':''}> Disponível na carta do restaurante</label>${w ? `<label class="check-field full"><input name="archived" type="checkbox" ${d.archived?'checked':''}> Arquivar referência (não apagar o histórico)</label>` : `
       ${receiptLocationFields()}<label class="field">Garrafas a adicionar<input type="number" name="receive_amount" min="1" max="10000" step="1" inputmode="numeric" required value="1"></label>`}</div><p class="helper-text">Confirma a gama, a colheita e o formato no levantamento antes de alterar uma referência.</p><div class="modal-actions"><button class="btn btn-outline" type="button" data-close-modal>Cancelar</button><button class="btn btn-primary" type="submit">Guardar vinho ${icon('check')}</button></div></form>`,true);
-    if (!w) bindReceiptLocation($('#wine-editor'));
+    if (!w) bindReceiptLocation($('#wine-editor'), preset);
   }
   async function doMovement(fd,form){
     if (readOnly()) throw new Error('Esta conta tem acesso de consulta.');
@@ -1545,6 +1603,7 @@
     }
     if (action === 'map-position') { openMapPosition(el.dataset.position); return; }
     if (action === 'map-image') { await openMapImage(el); return; }
+    if (action === 'map-add') { openEditor(null, {shelf:el.dataset.zone, position:el.dataset.position}); return; }
     if (action === 'inventory-area') {
       state.area = el.dataset.area;
       state.page = 1;
@@ -1555,6 +1614,15 @@
     const w=getWine(el.dataset.id);
     if(['sale','refill','return','receive','count','loss'].includes(action)){openMove(w,action);return;}
     if(action==='details'){openDetails(w);return;}
+    if (action === 'shelf-move' || action === 'shelf-remove') {
+      if (w && String(w.updated_at ?? '') !== el.dataset.revision) {
+        openDetails(w);
+        toast('O stock mudou. Confirma a prateleira de origem.', 'warning');
+      } else {
+        openShelfChange(w, Number(el.dataset.shelfIndex), action === 'shelf-remove');
+      }
+      return;
+    }
     if(action==='alternatives'){openAlternatives(w);return;}
     if(action==='edit'){openEditor(w);return;}
     if(action==='add'){openEditor();return;}
@@ -1581,7 +1649,7 @@
   async function handleSubmit(e) {
     const form = e.target;
     if (form.id === 'auth-form') { e.preventDefault(); await doAuth(e); return; }
-    if (!['movement-form', 'wine-editor', 'refill-resolution'].includes(form.id)) return;
+    if (!['movement-form', 'wine-editor', 'refill-resolution', 'shelf-change'].includes(form.id)) return;
     e.preventDefault();
     if (state.busy) return;
     const fd = new FormData(form);
@@ -1596,6 +1664,8 @@
         else toast(form.dataset.kind === 'count' ? 'Contagem guardada.' : 'Stock atualizado com sucesso.');
       } else if (form.id === 'refill-resolution') {
         await resolveRefill(fd, form);
+      } else if (form.id === 'shelf-change') {
+        await saveShelfChange(fd, form);
       } else {
         await saveWine(fd, form);
         toast(form.dataset.id ? 'Referência atualizada.' : 'Vinho adicionado ao stock e ao mapa.');
@@ -1604,7 +1674,7 @@
       render();
     } catch (error) {
       toast(errorMessage(error), 'error');
-      if (form.dataset.kind === 'sale' || form.id === 'refill-resolution') {
+      if (form.dataset.kind === 'sale' || ['refill-resolution', 'shelf-change'].includes(form.id)) {
         await loadRemote({silent:true}).catch(() => updateChrome('offline'));
       }
     } finally {
